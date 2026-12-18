@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
@@ -14,19 +15,36 @@ const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const RATE_LIMIT_MAX_ATTEMPTS = 10;
 const MAX_TRACKED_IPS = 5000;
 const MAX_REVOKED_TOKENS = 10000;
+const MAX_OPERATORS = 100;
+const MAX_IP_HIT_STATS = 2000;
+const MAX_RECENT_HITS = 250;
 
-// Runtime signing key & per-boot scrypt salt for env-managed credentials
+// Runtime signing key & per-boot scrypt salt for env-managed admin credentials
 const SESSION_SECRET = crypto.randomBytes(32);
 const ENV_HASH_SALT = crypto.randomBytes(16).toString('hex');
 
-interface ClaimedOperator {
+type AccountRole = 'admin' | 'operator';
+
+interface ClaimedAdmin {
   id: string;
   salt: string;
   passwordHash: Buffer;
 }
 
+interface OperatorRecord {
+  id: string;
+  salt: string;
+  passwordHash: Buffer;
+  role: 'operator';
+  note: string;
+  createdBy: string;
+  createdAt: number;
+  active: boolean;
+}
+
 interface SessionPayload {
   sub: string;
+  role: AccountRole;
   jti: string;
   iat: number;
   exp: number;
@@ -34,16 +52,49 @@ interface SessionPayload {
 
 interface AuthenticatedRequest extends Request {
   operatorId?: string;
+  operatorRole?: AccountRole;
   tokenJti?: string;
   tokenExp?: number;
 }
 
-let claimedOperator: ClaimedOperator | null = null;
+interface IpHitStat {
+  ip: string;
+  totalHits: number;
+  authFailures: number;
+  rateLimitedCount: number;
+  blockedHits: number;
+  lastMethod: string;
+  lastPath: string;
+  lastStatus: number;
+  lastUserAgent: string;
+  firstSeenAt: number;
+  lastSeenAt: number;
+}
+
+interface RecentHitEvent {
+  id: string;
+  timestamp: number;
+  ip: string;
+  method: string;
+  path: string;
+  status: number;
+  userAgent: string;
+  operatorId: string | null;
+}
+
+let claimedAdmin: ClaimedAdmin | null = null;
 let cachedEnvDigest: { id: string; sourcePasswordHash: Buffer; scryptHash: Buffer } | null = null;
+
+const operators = new Map<string, OperatorRecord>();
 const revokedTokens = new Map<string, number>();
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 
-function getEnvCredentials(): { id: string; scryptHash: Buffer } | null {
+const ipHitStats = new Map<string, IpHitStat>();
+const recentHits: RecentHitEvent[] = [];
+const blockedServerIps = new Map<string, { ip: string; reason: string; blockedBy: string; blockedAt: number }>();
+let totalServerRequests = 0;
+
+function getEnvAdminCredentials(): { id: string; scryptHash: Buffer } | null {
   const id = process.env.OPERATOR_ID?.trim() ?? '';
   const password = process.env.OPERATOR_PASSWORD ?? '';
   if (id.length === 0 || password.length === 0) {
@@ -67,10 +118,46 @@ function getEnvCredentials(): { id: string; scryptHash: Buffer } | null {
   return { id: cachedEnvDigest.id, scryptHash: cachedEnvDigest.scryptHash };
 }
 
+function getActiveAdminId(): string | null {
+  const envAdmin = getEnvAdminCredentials();
+  if (envAdmin) return envAdmin.id;
+  if (claimedAdmin) return claimedAdmin.id;
+  return null;
+}
+
 function constantTimeStringEqual(a: string, b: string): boolean {
   const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
   const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
   return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function sanitizeText(val: unknown, maxLen: number): string {
+  if (typeof val !== 'string') return '';
+  return val.replace(/[\r\n\t\x00-\x1f\x7f]/g, ' ').trim().slice(0, maxLen);
+}
+
+function normalizeIp(raw: string | undefined): string {
+  if (!raw) return 'unknown';
+  let ip = raw.split(',')[0].trim();
+  if (ip.startsWith('::ffff:')) {
+    ip = ip.slice(7);
+  }
+  if (ip === '::1') {
+    ip = '127.0.0.1';
+  }
+  return sanitizeText(ip, 64) || 'unknown';
+}
+
+function getClientIp(req: Request): string {
+  return normalizeIp(req.ip || req.socket.remoteAddress);
+}
+
+function isLoopbackIp(ip: string): boolean {
+  return ip === '127.0.0.1' || ip === '::1' || ip.startsWith('127.');
+}
+
+function isValidIpAddress(ip: string): boolean {
+  return net.isIP(ip) !== 0;
 }
 
 function pruneRevokedTokens(now: number): void {
@@ -84,11 +171,12 @@ function pruneRevokedTokens(now: number): void {
   }
 }
 
-function issueToken(operatorId: string): { token: string; expiresAt: number } {
+function issueToken(operatorId: string, role: AccountRole): { token: string; expiresAt: number } {
   const now = Date.now();
   const expiresAt = now + SESSION_TTL_MS;
   const payload: SessionPayload = {
     sub: operatorId,
+    role,
     jti: crypto.randomBytes(16).toString('hex'),
     iat: now,
     exp: expiresAt,
@@ -123,6 +211,7 @@ function verifyToken(token: string): SessionPayload | null {
     const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as SessionPayload;
     if (
       typeof decoded.sub !== 'string' ||
+      (decoded.role !== 'admin' && decoded.role !== 'operator') ||
       typeof decoded.jti !== 'string' ||
       typeof decoded.exp !== 'number'
     ) {
@@ -134,14 +223,16 @@ function verifyToken(token: string): SessionPayload | null {
     pruneRevokedTokens(now);
     if (revokedTokens.has(decoded.jti)) return null;
 
+    // Immediately revoke access if an operator account was disabled or deleted
+    if (decoded.role === 'operator') {
+      const op = operators.get(decoded.sub);
+      if (!op || !op.active) return null;
+    }
+
     return decoded;
   } catch {
     return null;
   }
-}
-
-function getClientIp(req: Request): string {
-  return req.ip || req.socket.remoteAddress || 'unknown';
 }
 
 function checkRateLimit(ip: string): { allowed: boolean; retryAfterSec: number } {
@@ -181,6 +272,81 @@ function clearRateLimit(ip: string): void {
   loginAttempts.delete(ip);
 }
 
+function shouldTrackPath(reqPath: string): boolean {
+  if (
+    reqPath.startsWith('/@vite') ||
+    reqPath.startsWith('/@react-refresh') ||
+    reqPath.startsWith('/@id/') ||
+    reqPath.startsWith('/src/') ||
+    reqPath.startsWith('/node_modules/')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function recordServerHit(
+  ip: string,
+  method: string,
+  reqPath: string,
+  status: number,
+  userAgent: string,
+  operatorId: string | null,
+  blocked: boolean
+): void {
+  const now = Date.now();
+  totalServerRequests += 1;
+
+  if (ipHitStats.size >= MAX_IP_HIT_STATS && !ipHitStats.has(ip)) {
+    const oldestKey = ipHitStats.keys().next().value;
+    if (oldestKey) ipHitStats.delete(oldestKey);
+  }
+
+  const existing = ipHitStats.get(ip);
+  const isAuthFail = (reqPath === '/api/auth/login' || reqPath === '/api/auth/setup') && status === 401;
+  const isRateLimit = status === 429;
+
+  if (existing) {
+    existing.totalHits += 1;
+    if (isAuthFail) existing.authFailures += 1;
+    if (isRateLimit) existing.rateLimitedCount += 1;
+    if (blocked) existing.blockedHits += 1;
+    existing.lastMethod = method;
+    existing.lastPath = reqPath;
+    existing.lastStatus = status;
+    existing.lastUserAgent = userAgent;
+    existing.lastSeenAt = now;
+  } else {
+    ipHitStats.set(ip, {
+      ip,
+      totalHits: 1,
+      authFailures: isAuthFail ? 1 : 0,
+      rateLimitedCount: isRateLimit ? 1 : 0,
+      blockedHits: blocked ? 1 : 0,
+      lastMethod: method,
+      lastPath: reqPath,
+      lastStatus: status,
+      lastUserAgent: userAgent,
+      firstSeenAt: now,
+      lastSeenAt: now,
+    });
+  }
+
+  recentHits.unshift({
+    id: `hit-${now}-${crypto.randomBytes(3).toString('hex')}`,
+    timestamp: now,
+    ip,
+    method,
+    path: reqPath,
+    status,
+    userAgent,
+    operatorId,
+  });
+  if (recentHits.length > MAX_RECENT_HITS) {
+    recentHits.length = MAX_RECENT_HITS;
+  }
+}
+
 function requireJsonBody(req: Request, res: Response, next: NextFunction): void {
   if (!req.is('application/json')) {
     res.status(415).json({ error: 'Content-Type must be application/json.' });
@@ -202,8 +368,17 @@ function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunctio
     return;
   }
   req.operatorId = payload.sub;
+  req.operatorRole = payload.role;
   req.tokenJti = payload.jti;
   req.tokenExp = payload.exp;
+  next();
+}
+
+function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  if (req.operatorRole !== 'admin') {
+    res.status(403).json({ error: 'Administrator privileges required.' });
+    return;
+  }
   next();
 }
 
@@ -221,6 +396,36 @@ async function startServer(): Promise<void> {
     next();
   });
 
+  // Server-level IP hit tracker & blocklist enforcement
+  app.use((req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    const clientIp = getClientIp(req);
+    const reqPath = sanitizeText(req.path || '/', 120) || '/';
+    const method = sanitizeText(req.method || 'GET', 12) || 'GET';
+    const userAgent = sanitizeText(req.headers['user-agent'], 120) || 'unknown';
+
+    if (!isLoopbackIp(clientIp) && blockedServerIps.has(clientIp)) {
+      recordServerHit(clientIp, method, reqPath, 403, userAgent, null, true);
+      res.status(403).json({ error: 'Access blocked by administrator.' });
+      return;
+    }
+
+    if (shouldTrackPath(reqPath)) {
+      res.on('finish', () => {
+        recordServerHit(
+          clientIp,
+          method,
+          reqPath,
+          res.statusCode,
+          userAgent,
+          req.operatorId ?? null,
+          false
+        );
+      });
+    }
+
+    next();
+  });
+
   // Strict no-store cache control on all API endpoints
   app.use('/api', (_req: Request, res: Response, next: NextFunction) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
@@ -232,14 +437,14 @@ async function startServer(): Promise<void> {
 
   // Auth configuration status (never exposes credentials)
   app.get('/api/auth/status', (_req: Request, res: Response) => {
-    const envCreds = getEnvCredentials();
+    const envAdmin = getEnvAdminCredentials();
     res.json({
-      configured: envCreds !== null || claimedOperator !== null,
-      envManaged: envCreds !== null,
+      configured: envAdmin !== null || claimedAdmin !== null,
+      envManaged: envAdmin !== null,
     });
   });
 
-  // One-time first-run operator setup (rate-limited, locked once claimed or env-configured)
+  // One-time first-run ADMIN claim (rate-limited, locked once claimed or env-configured)
   app.post('/api/auth/setup', requireJsonBody, (req: Request, res: Response) => {
     const ip = getClientIp(req);
     const limit = checkRateLimit(ip);
@@ -251,9 +456,9 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    if (getEnvCredentials() !== null || claimedOperator !== null) {
+    if (getEnvAdminCredentials() !== null || claimedAdmin !== null) {
       recordFailedAttempt(ip);
-      res.status(409).json({ error: 'Operator access is already configured.' });
+      res.status(409).json({ error: 'Admin access is already configured.' });
       return;
     }
 
@@ -263,7 +468,7 @@ async function startServer(): Promise<void> {
     if (!/^[a-zA-Z0-9._@-]{3,64}$/.test(rawId)) {
       recordFailedAttempt(ip);
       res.status(400).json({
-        error: 'Operator ID must be 3 to 64 characters (letters, numbers, ., _, @, -).',
+        error: 'Admin ID must be 3 to 64 characters (letters, numbers, ., _, @, -).',
       });
       return;
     }
@@ -277,14 +482,14 @@ async function startServer(): Promise<void> {
 
     const salt = crypto.randomBytes(16).toString('hex');
     const passwordHash = crypto.scryptSync(rawPassword, salt, 64);
-    claimedOperator = { id: rawId, salt, passwordHash };
+    claimedAdmin = { id: rawId, salt, passwordHash };
 
     clearRateLimit(ip);
-    const { token, expiresAt } = issueToken(rawId);
-    res.status(201).json({ token, operatorId: rawId, expiresAt });
+    const { token, expiresAt } = issueToken(rawId, 'admin');
+    res.status(201).json({ token, operatorId: rawId, role: 'admin', expiresAt });
   });
 
-  // ID + Password login (rate-limited, scrypt + constant-time verification)
+  // ID + Password login (supports Admin and Admin-created Operator IDs)
   app.post('/api/auth/login', requireJsonBody, (req: Request, res: Response) => {
     const ip = getClientIp(req);
     const limit = checkRateLimit(ip);
@@ -296,9 +501,9 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const envCreds = getEnvCredentials();
-    if (!envCreds && !claimedOperator) {
-      res.status(409).json({ error: 'No operator credentials configured yet.' });
+    const envAdmin = getEnvAdminCredentials();
+    if (!envAdmin && !claimedAdmin) {
+      res.status(409).json({ error: 'No admin credentials configured yet.' });
       return;
     }
 
@@ -312,42 +517,58 @@ async function startServer(): Promise<void> {
       rawPassword.length > 128
     ) {
       recordFailedAttempt(ip);
-      res.status(401).json({ error: 'Invalid operator ID or password.' });
+      res.status(401).json({ error: 'Invalid ID or password.' });
       return;
     }
 
     let valid = false;
     let verifiedId = '';
+    let verifiedRole: AccountRole = 'operator';
 
-    if (envCreds) {
-      const idMatch = constantTimeStringEqual(rawId, envCreds.id);
+    // 1. Check Admin credentials first
+    if (envAdmin && constantTimeStringEqual(rawId, envAdmin.id)) {
       const candidateHash = crypto.scryptSync(rawPassword, ENV_HASH_SALT, 64);
-      const pwMatch = crypto.timingSafeEqual(candidateHash, envCreds.scryptHash);
-      valid = idMatch && pwMatch;
-      verifiedId = envCreds.id;
-    } else if (claimedOperator) {
-      const idMatch = constantTimeStringEqual(rawId, claimedOperator.id);
-      const candidateHash = crypto.scryptSync(rawPassword, claimedOperator.salt, 64);
-      const pwMatch = crypto.timingSafeEqual(candidateHash, claimedOperator.passwordHash);
-      valid = idMatch && pwMatch;
-      verifiedId = claimedOperator.id;
+      if (crypto.timingSafeEqual(candidateHash, envAdmin.scryptHash)) {
+        valid = true;
+        verifiedId = envAdmin.id;
+        verifiedRole = 'admin';
+      }
+    } else if (claimedAdmin && constantTimeStringEqual(rawId, claimedAdmin.id)) {
+      const candidateHash = crypto.scryptSync(rawPassword, claimedAdmin.salt, 64);
+      if (crypto.timingSafeEqual(candidateHash, claimedAdmin.passwordHash)) {
+        valid = true;
+        verifiedId = claimedAdmin.id;
+        verifiedRole = 'admin';
+      }
+    } else {
+      // 2. Check Admin-created Operator credentials
+      const op = operators.get(rawId);
+      if (op && op.active) {
+        const candidateHash = crypto.scryptSync(rawPassword, op.salt, 64);
+        if (crypto.timingSafeEqual(candidateHash, op.passwordHash)) {
+          valid = true;
+          verifiedId = op.id;
+          verifiedRole = 'operator';
+        }
+      }
     }
 
     if (!valid) {
       recordFailedAttempt(ip);
-      res.status(401).json({ error: 'Invalid operator ID or password.' });
+      res.status(401).json({ error: 'Invalid ID or password.' });
       return;
     }
 
     clearRateLimit(ip);
-    const { token, expiresAt } = issueToken(verifiedId);
-    res.json({ token, operatorId: verifiedId, expiresAt });
+    const { token, expiresAt } = issueToken(verifiedId, verifiedRole);
+    res.json({ token, operatorId: verifiedId, role: verifiedRole, expiresAt });
   });
 
   app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     res.json({
       authenticated: true,
       operatorId: req.operatorId,
+      role: req.operatorRole,
       expiresAt: req.tokenExp,
     });
   });
@@ -359,6 +580,208 @@ async function startServer(): Promise<void> {
     }
     res.json({ ok: true });
   });
+
+  // ---------------- Admin-Only: Operator ID Management ----------------
+  app.get(
+    '/api/admin/operators',
+    requireAuth,
+    requireAdmin,
+    (_req: AuthenticatedRequest, res: Response) => {
+      const list = Array.from(operators.values())
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .map((op) => ({
+          id: op.id,
+          role: op.role,
+          note: op.note,
+          createdBy: op.createdBy,
+          createdAt: op.createdAt,
+          active: op.active,
+        }));
+      res.json({ operators: list });
+    }
+  );
+
+  app.post(
+    '/api/admin/operators',
+    requireAuth,
+    requireAdmin,
+    requireJsonBody,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (operators.size >= MAX_OPERATORS) {
+        res.status(400).json({ error: `Operator cap (${MAX_OPERATORS}) reached.` });
+        return;
+      }
+
+      const rawId = typeof req.body?.id === 'string' ? req.body.id.trim() : '';
+      const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+      const note = sanitizeText(req.body?.note, 80);
+
+      if (!/^[a-zA-Z0-9._@-]{3,64}$/.test(rawId)) {
+        res.status(400).json({
+          error: 'Operator ID must be 3 to 64 characters (letters, numbers, ., _, @, -).',
+        });
+        return;
+      }
+      if (rawPassword.length < 8 || rawPassword.length > 128) {
+        res.status(400).json({
+          error: 'Password must be between 8 and 128 characters.',
+        });
+        return;
+      }
+
+      const adminId = getActiveAdminId();
+      if ((adminId && constantTimeStringEqual(rawId, adminId)) || operators.has(rawId)) {
+        res.status(409).json({ error: 'This ID already exists.' });
+        return;
+      }
+
+      const salt = crypto.randomBytes(16).toString('hex');
+      const passwordHash = crypto.scryptSync(rawPassword, salt, 64);
+      const record: OperatorRecord = {
+        id: rawId,
+        salt,
+        passwordHash,
+        role: 'operator',
+        note,
+        createdBy: req.operatorId ?? 'admin',
+        createdAt: Date.now(),
+        active: true,
+      };
+      operators.set(rawId, record);
+
+      res.status(201).json({
+        operator: {
+          id: record.id,
+          role: record.role,
+          note: record.note,
+          createdBy: record.createdBy,
+          createdAt: record.createdAt,
+          active: record.active,
+        },
+      });
+    }
+  );
+
+  app.patch(
+    '/api/admin/operators/:id',
+    requireAuth,
+    requireAdmin,
+    requireJsonBody,
+    (req: AuthenticatedRequest, res: Response) => {
+      const targetId = sanitizeText(req.params.id, 64);
+      const op = operators.get(targetId);
+      if (!op) {
+        res.status(404).json({ error: 'Operator not found.' });
+        return;
+      }
+      if (typeof req.body?.active !== 'boolean') {
+        res.status(400).json({ error: 'active boolean is required.' });
+        return;
+      }
+      op.active = req.body.active;
+      res.json({
+        operator: {
+          id: op.id,
+          role: op.role,
+          note: op.note,
+          createdBy: op.createdBy,
+          createdAt: op.createdAt,
+          active: op.active,
+        },
+      });
+    }
+  );
+
+  app.delete(
+    '/api/admin/operators/:id',
+    requireAuth,
+    requireAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      const targetId = sanitizeText(req.params.id, 64);
+      if (!operators.delete(targetId)) {
+        res.status(404).json({ error: 'Operator not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    }
+  );
+
+  // ---------------- Admin-Only: Server IP Hit Tracker & Blocklist ----------------
+  app.get(
+    '/api/admin/hits',
+    requireAuth,
+    requireAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      const currentAdminIp = getClientIp(req);
+      const statsList = Array.from(ipHitStats.values()).sort((a, b) => b.lastSeenAt - a.lastSeenAt);
+      const authFailures = statsList.reduce((acc, item) => acc + item.authFailures, 0);
+
+      res.json({
+        currentAdminIp,
+        summary: {
+          totalRequests: totalServerRequests,
+          uniqueIps: ipHitStats.size,
+          authFailures,
+          blockedIpsCount: blockedServerIps.size,
+        },
+        ipStats: statsList,
+        recentHits,
+        blockedIps: Array.from(blockedServerIps.values()),
+      });
+    }
+  );
+
+  app.post(
+    '/api/admin/hits/block',
+    requireAuth,
+    requireAdmin,
+    requireJsonBody,
+    (req: AuthenticatedRequest, res: Response) => {
+      const ip = normalizeIp(typeof req.body?.ip === 'string' ? req.body.ip : '');
+      const reason = sanitizeText(req.body?.reason, 80) || 'Blocked by admin';
+      const callerIp = getClientIp(req);
+
+      if (!isValidIpAddress(ip)) {
+        res.status(400).json({ error: 'Invalid IPv4/IPv6 address.' });
+        return;
+      }
+      if (isLoopbackIp(ip) || ip === callerIp) {
+        res.status(400).json({ error: 'Cannot block loopback or your own active IP.' });
+        return;
+      }
+
+      blockedServerIps.set(ip, {
+        ip,
+        reason,
+        blockedBy: req.operatorId ?? 'admin',
+        blockedAt: Date.now(),
+      });
+      res.status(201).json({ ok: true, ip });
+    }
+  );
+
+  app.delete(
+    '/api/admin/hits/block/:ip',
+    requireAuth,
+    requireAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      const ip = normalizeIp(req.params.ip);
+      blockedServerIps.delete(ip);
+      res.json({ ok: true });
+    }
+  );
+
+  app.delete(
+    '/api/admin/hits',
+    requireAuth,
+    requireAdmin,
+    (_req: AuthenticatedRequest, res: Response) => {
+      ipHitStats.clear();
+      recentHits.length = 0;
+      totalServerRequests = 0;
+      res.json({ ok: true });
+    }
+  );
 
   // Never fall through /api/* to SPA HTML
   app.use('/api', (_req: Request, res: Response) => {

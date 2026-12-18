@@ -17,7 +17,7 @@ interface AccessGateProps {
   envManaged: boolean;
   darkMode: boolean;
   onToggleTheme: () => void;
-  onAuthenticated: (token: string, operatorId: string) => void;
+  onAuthenticated: (token: string, operatorId: string, role: 'admin' | 'operator') => void;
 }
 
 type GateMode = 'login' | 'setup';
@@ -95,6 +95,7 @@ export const AccessGate: React.FC<AccessGateProps> = ({
       const data = (await res.json().catch(() => ({}))) as {
         token?: string;
         operatorId?: string;
+        role?: 'admin' | 'operator';
         error?: string;
       };
 
@@ -105,7 +106,7 @@ export const AccessGate: React.FC<AccessGateProps> = ({
 
       setPassword('');
       setConfirmPassword('');
-      onAuthenticated(data.token, data.operatorId);
+      onAuthenticated(data.token, data.operatorId, data.role === 'admin' ? 'admin' : 'operator');
     } catch {
       setError('Unable to reach authentication server.');
     } finally {

@@ -10,8 +10,10 @@ import {
   ShieldAlert,
   SlidersHorizontal,
   Sun,
+  Users,
 } from 'lucide-react';
 import { AccessGate } from './components/AccessGate';
+import { AdminAccessPanel } from './components/AdminAccessPanel';
 import { ConfigWhitelist } from './components/ConfigWhitelist';
 import { DeploymentBundle } from './components/DeploymentBundle';
 import { ModelSelfTestLab } from './components/ModelSelfTestLab';
@@ -25,13 +27,14 @@ import {
 } from './lib/firewallEngine';
 import { buildZipBlob } from './lib/zipBuilder';
 
-type NavTab = 'simulator' | 'config' | 'model' | 'bundle';
+type NavTab = 'simulator' | 'config' | 'model' | 'bundle' | 'admin';
 
-const NAV_ITEMS: { id: NavTab; label: string; icon: typeof Activity }[] = [
+const NAV_ITEMS: { id: NavTab; label: string; icon: typeof Activity; adminOnly?: boolean }[] = [
   { id: 'simulator', label: 'Sensor & Simulator', icon: Activity },
   { id: 'config', label: 'Config & Whitelist', icon: SlidersHorizontal },
   { id: 'model', label: 'Model & Self-Test', icon: FlaskConical },
   { id: 'bundle', label: 'Code & Deployment', icon: FileCode2 },
+  { id: 'admin', label: 'Operators & Server IPs', icon: Users, adminOnly: true },
 ];
 
 const STORAGE_CONFIG_KEY = 'aifw_config_v2';
@@ -77,6 +80,7 @@ export default function App() {
   const [envManaged, setEnvManaged] = useState<boolean>(false);
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [operatorId, setOperatorId] = useState<string | null>(null);
+  const [operatorRole, setOperatorRole] = useState<'admin' | 'operator' | null>(null);
 
   const refreshAuthStatus = async () => {
     setAuthStatusLoading(true);
@@ -117,6 +121,7 @@ export default function App() {
     const lockForInactivity = () => {
       setAuthToken(null);
       setOperatorId(null);
+      setOperatorRole(null);
       setEnforceMode(false);
       void fetch('/api/auth/logout', {
         method: 'POST',
@@ -141,6 +146,7 @@ export default function App() {
         if (!res.ok) {
           setAuthToken(null);
           setOperatorId(null);
+          setOperatorRole(null);
           setEnforceMode(false);
         }
       } catch {
@@ -210,17 +216,23 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
-  const handleAuthenticated = (token: string, id: string) => {
+  const handleAuthenticated = (token: string, id: string, role: 'admin' | 'operator') => {
     setAuthToken(token);
     setOperatorId(id);
+    setOperatorRole(role);
     setAuthConfigured(true);
+    if (role !== 'admin' && activeTab === 'admin') {
+      setActiveTab('simulator');
+    }
   };
 
   const handleSignOut = async () => {
     const token = authToken;
     setAuthToken(null);
     setOperatorId(null);
+    setOperatorRole(null);
     setEnforceMode(false);
+    setActiveTab('simulator');
     if (token) {
       try {
         await fetch('/api/auth/logout', {
@@ -234,7 +246,8 @@ export default function App() {
     void refreshAuthStatus();
   };
 
-  const activeNavLabel = NAV_ITEMS.find((n) => n.id === activeTab)?.label ?? 'Sensor & Simulator';
+  const visibleNavItems = NAV_ITEMS.filter((item) => !item.adminOnly || operatorRole === 'admin');
+  const activeNavLabel = visibleNavItems.find((n) => n.id === activeTab)?.label ?? 'Sensor & Simulator';
 
   if (authStatusLoading) {
     return (
@@ -270,7 +283,7 @@ export default function App() {
         </div>
 
         <nav className="flex-1 space-y-1 p-3">
-          {NAV_ITEMS.map((item) => {
+          {visibleNavItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
             return (
@@ -294,7 +307,9 @@ export default function App() {
         <div className="border-t border-slate-200 p-4 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <div className="text-[11px] text-slate-400 dark:text-slate-500">Operator</div>
+              <div className="text-[11px] text-slate-400 dark:text-slate-500">
+                {operatorRole === 'admin' ? 'Admin' : 'Operator'}
+              </div>
               <div className="truncate font-mono font-medium text-slate-900 dark:text-slate-100">
                 {operatorId}
               </div>
@@ -358,7 +373,7 @@ export default function App() {
         {/* Mobile Tab Switcher */}
         <div className="flex overflow-x-auto border-b border-slate-200 bg-white px-4 py-2 dark:border-slate-800 dark:bg-slate-900 lg:hidden">
           <div className="flex items-center gap-1">
-            {NAV_ITEMS.map((item) => {
+            {visibleNavItems.map((item) => {
               const active = activeTab === item.id;
               return (
                 <button
@@ -415,6 +430,10 @@ export default function App() {
               whitelistText={whitelistText}
               onDownloadZip={handleDownloadZip}
             />
+          )}
+
+          {activeTab === 'admin' && operatorRole === 'admin' && (
+            <AdminAccessPanel authToken={authToken} />
           )}
         </main>
       </div>
