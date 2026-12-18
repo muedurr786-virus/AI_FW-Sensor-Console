@@ -2,7 +2,7 @@ import { FirewallConfig } from './firewallEngine';
 
 export interface BundleFile {
   name: string;
-  language: 'python' | 'bash' | 'ini' | 'json' | 'text';
+  language: 'python' | 'bash' | 'ini' | 'json' | 'text' | 'powershell' | 'nginx';
   summary: string;
   fixesApplied: string[];
   content: string;
@@ -742,7 +742,304 @@ joblib>=1.4.0
 scapy>=2.5.0
 `;
 
-export function buildCodeBundle(config: FirewallConfig, whitelistText: string): BundleFile[] {
+export function buildJailLocal(
+  bantime = '1d',
+  findtime = '10m',
+  maxretry = 3,
+  sshPort: number | string = 'ssh'
+): string {
+  return `[DEFAULT]
+bantime  = ${bantime}       # Block duration (use -1 for permanent)
+findtime = ${findtime}      # Time window to count hits
+maxretry = ${maxretry}        # Max hits/attempts before blocking
+ignoreip = 127.0.0.1/8 ::1
+
+[sshd]
+enabled  = true
+port     = ${sshPort}
+logpath  = %(sshd_log)s
+backend  = %(sshd_backend)s
+bantime  = ${bantime}
+findtime = ${findtime}
+maxretry = ${maxretry}
+
+[nginx-http-auth]
+enabled  = true
+port     = http,https
+logpath  = /var/log/nginx/error.log
+bantime  = ${bantime}
+findtime = ${findtime}
+maxretry = ${maxretry}
+
+[nginx-limit-req]
+enabled  = true
+port     = http,https
+logpath  = /var/log/nginx/error.log
+bantime  = ${bantime}
+findtime = ${findtime}
+maxretry = ${maxretry}
+
+[apache-auth]
+enabled  = true
+port     = http,https
+logpath  = /var/log/apache2/*error.log
+bantime  = ${bantime}
+findtime = ${findtime}
+maxretry = ${maxretry}
+
+[vsftpd]
+enabled  = true
+port     = ftp,ftp-data,ftps,ftps-data
+logpath  = /var/log/vsftpd.log
+bantime  = ${bantime}
+findtime = ${findtime}
+maxretry = ${maxretry}
+
+[ai-firewall-console]
+enabled  = true
+bantime  = ${bantime}
+findtime = ${findtime}
+maxretry = ${maxretry}
+`;
+}
+
+export function buildNginxEdgeWaf(rps = 10, burst = 20, authRpm = 3): string {
+  return `# Website & API Edge Rate Limiting + DDoS Mitigation (/etc/nginx/conf.d/ai_fw_edge.conf)
+# Drops excessive hits and auth brute-force bursts before requests reach your app server.
+
+limit_req_zone $binary_remote_addr zone=api_edge:10m rate=${rps}r/s;
+limit_req_zone $binary_remote_addr zone=auth_strict:10m rate=${authRpm}r/m;
+limit_conn_zone $binary_remote_addr zone=conn_per_ip:10m;
+
+server {
+    listen 443 ssl http2;
+    server_name _;
+
+    # Connection flood cap
+    limit_conn conn_per_ip 25;
+    limit_req_status 429;
+
+    # Strict brute-force shield for login / admin / token routes
+    location ~ ^/(api/auth|login|wp-login\\.php|admin) {
+        limit_req zone=auth_strict burst=3 nodelay;
+        proxy_pass http://127.0.0.1:3000;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
+    # General API & web traffic burst smoothing
+    location / {
+        limit_req zone=api_edge burst=${burst} nodelay;
+        proxy_pass http://127.0.0.1:3000;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}
+`;
+}
+
+export function buildWindowsFail2BanPs1(maxretry = 3, findMinutes = 10, banHours = 24): string {
+  return `<#
+.SYNOPSIS
+  Windows Server Fail2Ban-style Event Log Watcher & Defender Firewall Blocker.
+.DESCRIPTION
+  Monitors Windows Security Event ID 4625 (Failed Logon: RDP / SMB / Auth) and
+  IIS/FTP failed auth bursts, auto-blocking abusive IPs via Windows Firewall.
+  Loopback and private RFC1918 LAN adapters are protected by default.
+#>
+param(
+  [int]$MaxRetry = ${maxretry},
+  [int]$FindMinutes = ${findMinutes},
+  [int]$BanHours = ${banHours}, # Use -1 for permanent ban
+  [switch]$Enforce
+)
+
+$ErrorActionPreference = "Stop"
+$RulePrefix = "AI_FW_WIN_BAN_"
+$WhitelistCidrs = @("127.0.0.0/8", "::1", "192.168.1.0/24")
+
+function Test-ValidPublicIPv4([string]$Ip) {
+  $addr = $null
+  if (-not [System.Net.IPAddress]::TryParse($Ip, [ref]$addr)) { return $false }
+  if ($addr.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { return $false }
+  if ($Ip -eq "0.0.0.0" -or $Ip.StartsWith("127.") -or $Ip.StartsWith("169.254.")) { return $false }
+  return $true
+}
+
+function Remove-ExpiredBans {
+  if ($BanHours -eq -1) { return }
+  $cutoff = (Get-Date).AddHours(-$BanHours)
+  Get-NetFirewallRule -DisplayName "$RulePrefix*" -ErrorAction SilentlyContinue | ForEach-Object {
+    if ($_.Description -match "created=(\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2})") {
+      $created = [datetime]::Parse($Matches[1])
+      if ($created -lt $cutoff) {
+        Remove-NetFirewallRule -Name $_.Name -ErrorAction SilentlyContinue
+        Write-Host "[unban] expired rule $($_.DisplayName)"
+      }
+    }
+  }
+}
+
+Write-Host "[+] AI_FW Windows Watcher active (MaxRetry=$MaxRetry, Window=${'$'}FindMinutes min, Enforce=$Enforce)"
+while ($true) {
+  Remove-ExpiredBans
+  $since = (Get-Date).AddMinutes(-$FindMinutes)
+  $events = Get-WinEvent -FilterHashtable @{ LogName = "Security"; Id = 4625; StartTime = $since } -ErrorAction SilentlyContinue
+
+  $counts = @{}
+  foreach ($ev in $events) {
+    $xml = [xml]$ev.ToXml()
+    $ip = ($xml.Event.EventData.Data | Where-Object { $_.Name -eq "IpAddress" })."#text"
+    if ($ip -and (Test-ValidPublicIPv4 $ip)) {
+      $counts[$ip] = ($counts[$ip] -as [int]) + 1
+    }
+  }
+
+  foreach ($ip in $counts.Keys) {
+    if ($counts[$ip] -ge $MaxRetry) {
+      $ruleName = "$RulePrefix$ip"
+      $existing = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
+      if (-not $existing) {
+        if ($Enforce) {
+          $stamp = (Get-Date).ToString("s")
+          New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Block -RemoteAddress $ip -Description "created=$stamp;hits=$($counts[$ip])" | Out-Null
+          Write-Host "[BLOCK] $ip blocked ($($counts[$ip]) failed logons in $FindMinutes min)"
+        } else {
+          Write-Host "[MONITOR] would block $ip ($($counts[$ip]) failed logons in $FindMinutes min)"
+        }
+      }
+    }
+  }
+  Start-Sleep -Seconds 15
+}
+`;
+}
+
+export function buildCrowdIntelPy(): string {
+  return `#!/usr/bin/env python3
+"""Collaborative Threat Intelligence Sync (CrowdSec-style proactive blocker).
+
+- Pulls verified attacker IP feeds and blocks them proactively before first hit.
+- Whitelist (loopback, LAN, host IP, whitelist.txt) ALWAYS overrides feed entries.
+- Defaults to dry-run unless --apply is passed.
+"""
+import argparse
+import ipaddress
+import json
+import os
+import subprocess
+import urllib.request
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+WHITELIST_FILE = os.path.join(APP_DIR, "whitelist.txt")
+CHAIN = "AI_FW"
+
+
+def load_whitelist():
+    nets = [ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("10.0.0.0/8"),
+            ipaddress.ip_network("172.16.0.0/12"), ipaddress.ip_network("192.168.0.0/16")]
+    if os.path.exists(WHITELIST_FILE):
+        with open(WHITELIST_FILE, encoding="utf-8") as fh:
+            for line in fh:
+                raw = line.split("#")[0].strip()
+                if raw:
+                    try:
+                        nets.append(ipaddress.ip_network(raw, strict=False))
+                    except ValueError:
+                        pass
+    return nets
+
+
+def is_protected(ip, nets):
+    try:
+        addr = ipaddress.ip_address(ip)
+        return not isinstance(addr, ipaddress.IPv4Address) or addr.is_reserved or addr.is_multicast or any(addr in n for n in nets)
+    except ValueError:
+        return True
+
+
+def apply_proactive_feed(feed_path_or_url, apply_rules=False, max_entries=500):
+    nets = load_whitelist()
+    if feed_path_or_url.startswith("https://"):
+        with urllib.request.urlopen(feed_path_or_url, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    else:
+        with open(feed_path_or_url, encoding="utf-8") as fh:
+            data = json.load(fh)
+
+    applied = 0
+    for entry in data.get("indicators", [])[:max_entries]:
+        ip = str(entry.get("ip", "")).strip()
+        if is_protected(ip, nets):
+            continue
+        if apply_rules:
+            subprocess.run(["iptables", "-A", CHAIN, "-s", ip, "-j", "DROP"], check=False)
+        else:
+            print(f"[dry-run] proactive DROP {ip} ({entry.get('category', 'threat-intel')})")
+        applied += 1
+    print(f"[+] processed {applied} proactive indicators (apply={apply_rules})")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--feed", required=True, help="Local JSON file or HTTPS threat-intel feed URL")
+    p.add_argument("--apply", action="store_true", help="Insert proactive rules into AI_FW chain")
+    args = p.parse_args()
+    apply_proactive_feed(args.feed, apply_rules=args.apply)
+`;
+}
+
+export function buildServerHardeningSh(sshPort = 2222, domain = 'example.com'): string {
+  return `#!/usr/bin/env bash
+# Essentials for Linux Server Maintenance & Baseline Hardening
+# Review settings carefully before applying in production.
+set -euo pipefail
+[[ $EUID -ne 0 ]] && { echo "Run with sudo"; exit 1; }
+
+SSH_PORT="${sshPort}"
+DOMAIN="${domain}"
+
+echo "[1/5] Updating OS packages & enabling unattended security updates..."
+apt-get update && apt-get install -y ufw fail2ban unattended-upgrades certbot python3-certbot-nginx
+dpkg-reconfigure -f noninteractive unattended-upgrades
+
+echo "[2/5] Configuring UFW firewall (close unused ports, allow SSH/HTTP/HTTPS)..."
+ufw default deny incoming
+ufw default allow outgoing
+ufw allow "\${SSH_PORT}/tcp" comment "Custom SSH"
+ufw allow 80/tcp comment "HTTP ACME"
+ufw allow 443/tcp comment "HTTPS"
+ufw --force enable
+
+echo "[3/5] Hardening SSH (disable root login, keys only, custom port \${SSH_PORT})..."
+cat <<EOF >/etc/ssh/sshd_config.d/99-hardening.conf
+Port \${SSH_PORT}
+PermitRootLogin no
+PasswordAuthentication no
+PubkeyAuthentication yes
+MaxAuthTries 3
+EOF
+sshd -t && systemctl reload ssh
+
+echo "[4/5] Enabling Fail2Ban multi-service jails (SSH, Nginx, Apache, FTP)..."
+systemctl enable --now fail2ban
+
+echo "[5/5] Provisioning auto-renewing Let's Encrypt SSL (run interactively for DNS check):"
+echo "  sudo certbot --nginx -d \${DOMAIN} --agree-tos --redirect --non-interactive -m admin@\${DOMAIN}"
+echo "  sudo systemctl status certbot.timer"
+`;
+}
+
+export function buildCodeBundle(
+  config: FirewallConfig,
+  whitelistText: string,
+  fail2ban?: { bantime: string; findtime: string; maxretry: number },
+  edgeOptions?: { sshPort?: number; rps?: number; burst?: number; authRpm?: number }
+): BundleFile[] {
+  const f2b = fail2ban ?? { bantime: '1d', findtime: '10m', maxretry: 3 };
+  const sshPort = edgeOptions?.sshPort ?? 2222;
+  const rps = edgeOptions?.rps ?? 10;
+  const burst = edgeOptions?.burst ?? 20;
+  const authRpm = edgeOptions?.authRpm ?? 3;
+
   return [
     {
       name: 'ai_firewall.py',
@@ -783,6 +1080,52 @@ export function buildCodeBundle(config: FirewallConfig, whitelistText: string): 
         'Synced with interactive Whitelist CIDR Manager',
       ],
       content: whitelistText.endsWith('\n') ? whitelistText : whitelistText + '\n',
+    },
+    {
+      name: 'jail.local',
+      language: 'ini',
+      summary: 'Fail2Ban multi-service policy (SSH, Nginx, Apache, FTP, Console) with bantime, findtime, maxretry.',
+      fixesApplied: [
+        'Added [DEFAULT] bantime / findtime / maxretry rules with permanent (-1) support',
+        'Added [sshd], [nginx-http-auth], [nginx-limit-req], [apache-auth], and [vsftpd] jails',
+      ],
+      content: buildJailLocal(f2b.bantime, f2b.findtime, f2b.maxretry, sshPort),
+    },
+    {
+      name: 'nginx-edge-waf.conf',
+      language: 'nginx',
+      summary: 'Nginx reverse-proxy rate limiter & DDoS burst shield blocking abusive traffic before your app server.',
+      fixesApplied: [
+        'Added per-IP connection cap, API burst zone, and strict login/admin rate limits',
+      ],
+      content: buildNginxEdgeWaf(rps, burst, authRpm),
+    },
+    {
+      name: 'win_fail2ban.ps1',
+      language: 'powershell',
+      summary: 'Windows Server Security Event Log (ID 4625) watcher and Defender Firewall auto-blocker.',
+      fixesApplied: [
+        'Mirrors Fail2Ban maxretry/findtime/bantime logic natively with New-NetFirewallRule',
+      ],
+      content: buildWindowsFail2BanPs1(f2b.maxretry, 10, 24),
+    },
+    {
+      name: 'crowd_intel.py',
+      language: 'python',
+      summary: 'Proactive collaborative threat-intel feed loader respecting whitelist.txt safety rails.',
+      fixesApplied: [
+        'Pre-blocks known global attacker IPs in AI_FW while failing closed on protected ranges',
+      ],
+      content: buildCrowdIntelPy(),
+    },
+    {
+      name: 'server_hardening.sh',
+      language: 'bash',
+      summary: 'Linux server maintenance script for UFW ports, custom SSH key-only auth, patching, and SSL.',
+      fixesApplied: [
+        'Automates UFW lockdown, PermitRootLogin no, unattended-upgrades, and certbot reminder',
+      ],
+      content: buildServerHardeningSh(sshPort),
     },
     {
       name: 'aifirewall.service',

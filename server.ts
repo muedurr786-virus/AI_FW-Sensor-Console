@@ -82,6 +82,40 @@ interface RecentHitEvent {
   operatorId: string | null;
 }
 
+interface BlockedIpRecord {
+  ip: string;
+  reason: string;
+  blockedBy: string;
+  blockedAt: number;
+  expiresAt: number | null; // null = permanent (-1)
+}
+
+interface Fail2BanPolicy {
+  bantime: string;
+  bantimeMs: number; // -1 for permanent
+  findtime: string;
+  findtimeMs: number;
+  maxretry: number;
+}
+
+interface DefensePolicy {
+  proactiveIntelEnabled: boolean;
+  shareAnonymizedSignals: boolean;
+  edgeBurstEnabled: boolean;
+  maxHitsPer10s: number;
+  autoBanOnBurst: boolean;
+}
+
+interface ThreatIndicator {
+  ip: string;
+  category: 'ssh-bruteforce' | 'http-flood' | 'ftp-spray' | 'scanner';
+  reports: number;
+  confidence: number;
+  source: 'community' | 'local-sensor';
+  addedAt: number;
+  active: boolean;
+}
+
 let claimedAdmin: ClaimedAdmin | null = null;
 let cachedEnvDigest: { id: string; sourcePasswordHash: Buffer; scryptHash: Buffer } | null = null;
 
@@ -91,8 +125,77 @@ const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 
 const ipHitStats = new Map<string, IpHitStat>();
 const recentHits: RecentHitEvent[] = [];
-const blockedServerIps = new Map<string, { ip: string; reason: string; blockedBy: string; blockedAt: number }>();
+const blockedServerIps = new Map<string, BlockedIpRecord>();
+const fail2banRetries = new Map<string, number[]>();
+const edgeBurstTimestamps = new Map<string, number[]>();
 let totalServerRequests = 0;
+
+let fail2banPolicy: Fail2BanPolicy = {
+  bantime: '1d',
+  bantimeMs: 24 * 60 * 60 * 1000,
+  findtime: '10m',
+  findtimeMs: 10 * 60 * 1000,
+  maxretry: 3,
+};
+
+let defensePolicy: DefensePolicy = {
+  proactiveIntelEnabled: true,
+  shareAnonymizedSignals: true,
+  edgeBurstEnabled: true,
+  maxHitsPer10s: 40,
+  autoBanOnBurst: true,
+};
+
+const threatIndicators = new Map<string, ThreatIndicator>([
+  [
+    '185.220.101.47',
+    {
+      ip: '185.220.101.47',
+      category: 'ssh-bruteforce',
+      reports: 1420,
+      confidence: 0.99,
+      source: 'community',
+      addedAt: Date.now() - 86_400_000,
+      active: true,
+    },
+  ],
+  [
+    '45.155.205.233',
+    {
+      ip: '45.155.205.233',
+      category: 'http-flood',
+      reports: 874,
+      confidence: 0.97,
+      source: 'community',
+      addedAt: Date.now() - 43_200_000,
+      active: true,
+    },
+  ],
+  [
+    '91.240.118.172',
+    {
+      ip: '91.240.118.172',
+      category: 'ftp-spray',
+      reports: 519,
+      confidence: 0.96,
+      source: 'community',
+      addedAt: Date.now() - 21_600_000,
+      active: true,
+    },
+  ],
+  [
+    '194.26.135.84',
+    {
+      ip: '194.26.135.84',
+      category: 'scanner',
+      reports: 2310,
+      confidence: 0.99,
+      source: 'community',
+      addedAt: Date.now() - 7_200_000,
+      active: true,
+    },
+  ],
+]);
 
 function getEnvAdminCredentials(): { id: string; scryptHash: Buffer } | null {
   const id = process.env.OPERATOR_ID?.trim() ?? '';
@@ -158,6 +261,103 @@ function isLoopbackIp(ip: string): boolean {
 
 function isValidIpAddress(ip: string): boolean {
   return net.isIP(ip) !== 0;
+}
+
+function parseDurationMs(raw: unknown, allowPermanent: boolean): { normalized: string; ms: number } | null {
+  if (typeof raw === 'number' && Number.isInteger(raw)) {
+    if (allowPermanent && raw === -1) return { normalized: '-1', ms: -1 };
+    if (raw >= 10 && raw <= 365 * 24 * 3600) {
+      return { normalized: `${raw}s`, ms: raw * 1000 };
+    }
+    return null;
+  }
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (allowPermanent && trimmed === '-1') {
+    return { normalized: '-1', ms: -1 };
+  }
+  const match = /^(\d{1,6})(s|m|h|d|w)?$/.exec(trimmed);
+  if (!match) return null;
+  const value = Number(match[1]);
+  const unit = match[2] ?? 's';
+  const multMap: Record<string, number> = {
+    s: 1000,
+    m: 60 * 1000,
+    h: 60 * 60 * 1000,
+    d: 24 * 60 * 60 * 1000,
+    w: 7 * 24 * 60 * 60 * 1000,
+  };
+  const ms = value * multMap[unit];
+  if (ms < 10_000 || ms > 365 * 24 * 60 * 60 * 1000) return null;
+  return { normalized: `${value}${unit}`, ms };
+}
+
+function pruneExpiredServerBlocks(now: number): void {
+  for (const [ip, rec] of blockedServerIps.entries()) {
+    if (rec.expiresAt !== null && rec.expiresAt <= now) {
+      blockedServerIps.delete(ip);
+    }
+  }
+}
+
+function recordFail2BanRetry(ip: string, now: number): void {
+  if (isLoopbackIp(ip) || !isValidIpAddress(ip)) return;
+  if (blockedServerIps.has(ip)) return;
+
+  if (fail2banRetries.size >= MAX_TRACKED_IPS && !fail2banRetries.has(ip)) {
+    const oldest = fail2banRetries.keys().next().value;
+    if (oldest) fail2banRetries.delete(oldest);
+  }
+
+  const windowStart = now - fail2banPolicy.findtimeMs;
+  const existing = (fail2banRetries.get(ip) ?? []).filter((ts) => ts >= windowStart);
+  existing.push(now);
+
+  if (existing.length >= fail2banPolicy.maxretry) {
+    fail2banRetries.delete(ip);
+    blockedServerIps.set(ip, {
+      ip,
+      reason: `Auto-banned (${fail2banPolicy.maxretry} hits in ${fail2banPolicy.findtime})`,
+      blockedBy: 'auto-fail2ban',
+      blockedAt: now,
+      expiresAt: fail2banPolicy.bantimeMs === -1 ? null : now + fail2banPolicy.bantimeMs,
+    });
+    if (defensePolicy.shareAnonymizedSignals && !threatIndicators.has(ip)) {
+      threatIndicators.set(ip, {
+        ip,
+        category: 'ssh-bruteforce',
+        reports: 1,
+        confidence: 0.95,
+        source: 'local-sensor',
+        addedAt: now,
+        active: true,
+      });
+    }
+  } else {
+    fail2banRetries.set(ip, existing);
+  }
+}
+
+function checkEdgeBurst(ip: string, now: number): boolean {
+  if (!defensePolicy.edgeBurstEnabled || isLoopbackIp(ip) || !isValidIpAddress(ip)) {
+    return false;
+  }
+  if (edgeBurstTimestamps.size >= MAX_TRACKED_IPS && !edgeBurstTimestamps.has(ip)) {
+    const oldest = edgeBurstTimestamps.keys().next().value;
+    if (oldest) edgeBurstTimestamps.delete(oldest);
+  }
+  const cutoff = now - 10_000;
+  const recent = (edgeBurstTimestamps.get(ip) ?? []).filter((ts) => ts >= cutoff);
+  recent.push(now);
+  edgeBurstTimestamps.set(ip, recent);
+
+  if (recent.length > defensePolicy.maxHitsPer10s) {
+    if (defensePolicy.autoBanOnBurst) {
+      recordFail2BanRetry(ip, now);
+    }
+    return true;
+  }
+  return false;
 }
 
 function pruneRevokedTokens(now: number): void {
@@ -304,7 +504,12 @@ function recordServerHit(
 
   const existing = ipHitStats.get(ip);
   const isAuthFail = (reqPath === '/api/auth/login' || reqPath === '/api/auth/setup') && status === 401;
+  const isUnauthorizedAdmin = reqPath.startsWith('/api/admin') && (status === 401 || status === 403);
   const isRateLimit = status === 429;
+
+  if (!blocked && (isAuthFail || isUnauthorizedAdmin)) {
+    recordFail2BanRetry(ip, now);
+  }
 
   if (existing) {
     existing.totalHits += 1;
@@ -396,8 +601,10 @@ async function startServer(): Promise<void> {
     next();
   });
 
-  // Server-level IP hit tracker & blocklist enforcement
+  // Server-level IP hit tracker, proactive threat intel, edge burst & blocklist enforcement
   app.use((req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    const now = Date.now();
+    pruneExpiredServerBlocks(now);
     const clientIp = getClientIp(req);
     const reqPath = sanitizeText(req.path || '/', 120) || '/';
     const method = sanitizeText(req.method || 'GET', 12) || 'GET';
@@ -406,6 +613,22 @@ async function startServer(): Promise<void> {
     if (!isLoopbackIp(clientIp) && blockedServerIps.has(clientIp)) {
       recordServerHit(clientIp, method, reqPath, 403, userAgent, null, true);
       res.status(403).json({ error: 'Access blocked by administrator.' });
+      return;
+    }
+
+    if (defensePolicy.proactiveIntelEnabled && !isLoopbackIp(clientIp)) {
+      const threat = threatIndicators.get(clientIp);
+      if (threat && threat.active) {
+        recordServerHit(clientIp, method, reqPath, 403, userAgent, null, true);
+        res.status(403).json({ error: 'Proactively blocked by global threat intelligence.' });
+        return;
+      }
+    }
+
+    if (reqPath.startsWith('/api/') && checkEdgeBurst(clientIp, now)) {
+      recordServerHit(clientIp, method, reqPath, 429, userAgent, null, false);
+      res.setHeader('Retry-After', '10');
+      res.status(429).json({ error: 'Excessive API hit rate detected by edge limiter.' });
       return;
     }
 
@@ -706,18 +929,24 @@ async function startServer(): Promise<void> {
     }
   );
 
-  // ---------------- Admin-Only: Server IP Hit Tracker & Blocklist ----------------
+  // ---------------- Admin-Only: Server IP Hit Tracker & Fail2Ban Policy ----------------
   app.get(
     '/api/admin/hits',
     requireAuth,
     requireAdmin,
     (req: AuthenticatedRequest, res: Response) => {
+      pruneExpiredServerBlocks(Date.now());
       const currentAdminIp = getClientIp(req);
       const statsList = Array.from(ipHitStats.values()).sort((a, b) => b.lastSeenAt - a.lastSeenAt);
       const authFailures = statsList.reduce((acc, item) => acc + item.authFailures, 0);
 
       res.json({
         currentAdminIp,
+        fail2ban: {
+          bantime: fail2banPolicy.bantime,
+          findtime: fail2banPolicy.findtime,
+          maxretry: fail2banPolicy.maxretry,
+        },
         summary: {
           totalRequests: totalServerRequests,
           uniqueIps: ipHitStats.size,
@@ -727,6 +956,53 @@ async function startServer(): Promise<void> {
         ipStats: statsList,
         recentHits,
         blockedIps: Array.from(blockedServerIps.values()),
+      });
+    }
+  );
+
+  app.put(
+    '/api/admin/fail2ban',
+    requireAuth,
+    requireAdmin,
+    requireJsonBody,
+    (req: AuthenticatedRequest, res: Response) => {
+      const parsedBan = parseDurationMs(req.body?.bantime, true);
+      const parsedFind = parseDurationMs(req.body?.findtime, false);
+      const rawMaxRetry = req.body?.maxretry;
+
+      if (!parsedBan) {
+        res.status(400).json({
+          error: 'bantime must be a valid duration (e.g. 10m, 1h, 1d) or -1 for permanent.',
+        });
+        return;
+      }
+      if (!parsedFind || parsedFind.ms > 7 * 24 * 60 * 60 * 1000) {
+        res.status(400).json({
+          error: 'findtime must be between 10s and 7d (e.g. 10m, 1h).',
+        });
+        return;
+      }
+      if (typeof rawMaxRetry !== 'number' || !Number.isInteger(rawMaxRetry) || rawMaxRetry < 1 || rawMaxRetry > 1000) {
+        res.status(400).json({
+          error: 'maxretry must be an integer between 1 and 1000.',
+        });
+        return;
+      }
+
+      fail2banPolicy = {
+        bantime: parsedBan.normalized,
+        bantimeMs: parsedBan.ms,
+        findtime: parsedFind.normalized,
+        findtimeMs: parsedFind.ms,
+        maxretry: rawMaxRetry,
+      };
+
+      res.json({
+        fail2ban: {
+          bantime: fail2banPolicy.bantime,
+          findtime: fail2banPolicy.findtime,
+          maxretry: fail2banPolicy.maxretry,
+        },
       });
     }
   );
@@ -750,11 +1026,13 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      const now = Date.now();
       blockedServerIps.set(ip, {
         ip,
         reason,
         blockedBy: req.operatorId ?? 'admin',
-        blockedAt: Date.now(),
+        blockedAt: now,
+        expiresAt: fail2banPolicy.bantimeMs === -1 ? null : now + fail2banPolicy.bantimeMs,
       });
       res.status(201).json({ ok: true, ip });
     }
@@ -767,6 +1045,7 @@ async function startServer(): Promise<void> {
     (req: AuthenticatedRequest, res: Response) => {
       const ip = normalizeIp(req.params.ip);
       blockedServerIps.delete(ip);
+      fail2banRetries.delete(ip);
       res.json({ ok: true });
     }
   );
@@ -780,6 +1059,100 @@ async function startServer(): Promise<void> {
       recentHits.length = 0;
       totalServerRequests = 0;
       res.json({ ok: true });
+    }
+  );
+
+  // ---------------- Admin-Only: Collaborative Threat Intel & Edge Burst Policy ----------------
+  app.get(
+    '/api/admin/defense',
+    requireAuth,
+    requireAdmin,
+    (_req: AuthenticatedRequest, res: Response) => {
+      res.json({
+        policy: defensePolicy,
+        indicators: Array.from(threatIndicators.values()).sort((a, b) => b.reports - a.reports),
+      });
+    }
+  );
+
+  app.put(
+    '/api/admin/defense',
+    requireAuth,
+    requireAdmin,
+    requireJsonBody,
+    (req: AuthenticatedRequest, res: Response) => {
+      const proactiveIntelEnabled =
+        typeof req.body?.proactiveIntelEnabled === 'boolean'
+          ? req.body.proactiveIntelEnabled
+          : defensePolicy.proactiveIntelEnabled;
+      const shareAnonymizedSignals =
+        typeof req.body?.shareAnonymizedSignals === 'boolean'
+          ? req.body.shareAnonymizedSignals
+          : defensePolicy.shareAnonymizedSignals;
+      const edgeBurstEnabled =
+        typeof req.body?.edgeBurstEnabled === 'boolean'
+          ? req.body.edgeBurstEnabled
+          : defensePolicy.edgeBurstEnabled;
+      const autoBanOnBurst =
+        typeof req.body?.autoBanOnBurst === 'boolean'
+          ? req.body.autoBanOnBurst
+          : defensePolicy.autoBanOnBurst;
+
+      const rawMaxHits = req.body?.maxHitsPer10s;
+      const maxHitsPer10s =
+        typeof rawMaxHits === 'number' && Number.isInteger(rawMaxHits)
+          ? rawMaxHits
+          : defensePolicy.maxHitsPer10s;
+
+      if (maxHitsPer10s < 5 || maxHitsPer10s > 5000) {
+        res.status(400).json({ error: 'maxHitsPer10s must be an integer between 5 and 5000.' });
+        return;
+      }
+
+      defensePolicy = {
+        proactiveIntelEnabled,
+        shareAnonymizedSignals,
+        edgeBurstEnabled,
+        maxHitsPer10s,
+        autoBanOnBurst,
+      };
+      res.json({ policy: defensePolicy });
+    }
+  );
+
+  app.post(
+    '/api/admin/threat-intel',
+    requireAuth,
+    requireAdmin,
+    requireJsonBody,
+    (req: AuthenticatedRequest, res: Response) => {
+      const ip = normalizeIp(typeof req.body?.ip === 'string' ? req.body.ip : '');
+      if (!isValidIpAddress(ip) || isLoopbackIp(ip)) {
+        res.status(400).json({ error: 'Valid non-loopback IPv4/IPv6 address required.' });
+        return;
+      }
+      const allowedCategories = ['ssh-bruteforce', 'http-flood', 'ftp-spray', 'scanner'] as const;
+      const rawCat = typeof req.body?.category === 'string' ? req.body.category : 'scanner';
+      const category = (allowedCategories as readonly string[]).includes(rawCat)
+        ? (rawCat as ThreatIndicator['category'])
+        : 'scanner';
+
+      const existing = threatIndicators.get(ip);
+      const record: ThreatIndicator = {
+        ip,
+        category,
+        reports: existing ? existing.reports + 1 : 1,
+        confidence: 0.96,
+        source: 'local-sensor',
+        addedAt: Date.now(),
+        active: typeof req.body?.active === 'boolean' ? req.body.active : true,
+      };
+      if (threatIndicators.size >= MAX_TRACKED_IPS && !threatIndicators.has(ip)) {
+        const oldest = threatIndicators.keys().next().value;
+        if (oldest) threatIndicators.delete(oldest);
+      }
+      threatIndicators.set(ip, record);
+      res.status(201).json({ indicator: record });
     }
   );
 

@@ -6,15 +6,22 @@ import { FirewallConfig } from '../lib/firewallEngine';
 interface DeploymentBundleProps {
   config: FirewallConfig;
   whitelistText: string;
+  fail2ban?: { bantime: string; findtime: string; maxretry: number };
+  edgeOptions?: { sshPort?: number; rps?: number; burst?: number; authRpm?: number };
   onDownloadZip: () => void;
 }
 
 export const DeploymentBundle: React.FC<DeploymentBundleProps> = ({
   config,
   whitelistText,
+  fail2ban,
+  edgeOptions,
   onDownloadZip,
 }) => {
-  const files = useMemo(() => buildCodeBundle(config, whitelistText), [config, whitelistText]);
+  const files = useMemo(
+    () => buildCodeBundle(config, whitelistText, fail2ban, edgeOptions),
+    [config, whitelistText, fail2ban, edgeOptions]
+  );
   const [selectedName, setSelectedName] = useState<string>('ai_firewall.py');
   const [copiedName, setCopiedName] = useState<string | null>(null);
 
@@ -64,7 +71,7 @@ export const DeploymentBundle: React.FC<DeploymentBundleProps> = ({
             className="inline-flex items-center gap-2 rounded-md bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-slate-200 whitespace-nowrap shrink-0"
           >
             <FolderArchive className="h-4 w-4" />
-            <span>Download All 9 Files (.zip)</span>
+            <span>Download All {files.length} Files (.zip)</span>
           </button>
         </div>
 

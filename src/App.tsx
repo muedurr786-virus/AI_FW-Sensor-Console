@@ -4,6 +4,7 @@ import {
   FileCode2,
   FolderArchive,
   FlaskConical,
+  Globe,
   LogOut,
   Moon,
   Shield,
@@ -11,13 +12,16 @@ import {
   SlidersHorizontal,
   Sun,
   Users,
+  Wrench,
 } from 'lucide-react';
 import { AccessGate } from './components/AccessGate';
-import { AdminAccessPanel } from './components/AdminAccessPanel';
+import { AdminAccessPanel, Fail2BanConfig } from './components/AdminAccessPanel';
 import { ConfigWhitelist } from './components/ConfigWhitelist';
 import { DeploymentBundle } from './components/DeploymentBundle';
 import { ModelSelfTestLab } from './components/ModelSelfTestLab';
 import { SensorSimulator } from './components/SensorSimulator';
+import { EdgeDefenseOptions, ServerDefensePanel } from './components/ServerDefensePanel';
+import { ServerMaintenance } from './components/ServerMaintenance';
 import { buildCodeBundle } from './lib/codeBundle';
 import {
   DEFAULT_CONFIG,
@@ -27,10 +31,12 @@ import {
 } from './lib/firewallEngine';
 import { buildZipBlob } from './lib/zipBuilder';
 
-type NavTab = 'simulator' | 'config' | 'model' | 'bundle' | 'admin';
+type NavTab = 'simulator' | 'defense' | 'maintenance' | 'config' | 'model' | 'bundle' | 'admin';
 
 const NAV_ITEMS: { id: NavTab; label: string; icon: typeof Activity; adminOnly?: boolean }[] = [
   { id: 'simulator', label: 'Sensor & Simulator', icon: Activity },
+  { id: 'defense', label: 'Log & Edge Defense', icon: Globe },
+  { id: 'maintenance', label: 'Server Maintenance', icon: Wrench },
   { id: 'config', label: 'Config & Whitelist', icon: SlidersHorizontal },
   { id: 'model', label: 'Model & Self-Test', icon: FlaskConical },
   { id: 'bundle', label: 'Code & Deployment', icon: FileCode2 },
@@ -81,6 +87,17 @@ export default function App() {
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [operatorId, setOperatorId] = useState<string | null>(null);
   const [operatorRole, setOperatorRole] = useState<'admin' | 'operator' | null>(null);
+  const [fail2banPolicy, setFail2banPolicy] = useState<Fail2BanConfig>({
+    bantime: '1d',
+    findtime: '10m',
+    maxretry: 3,
+  });
+  const [sshPort, setSshPort] = useState<number>(2222);
+  const [edgeOptions, setEdgeOptions] = useState<EdgeDefenseOptions>({
+    rps: 10,
+    burst: 20,
+    authRpm: 3,
+  });
 
   const refreshAuthStatus = async () => {
     setAuthStatusLoading(true);
@@ -206,7 +223,10 @@ export default function App() {
   };
 
   const handleDownloadZip = () => {
-    const files = buildCodeBundle(config, whitelistText);
+    const files = buildCodeBundle(config, whitelistText, fail2banPolicy, {
+      sshPort,
+      ...edgeOptions,
+    });
     const blob = buildZipBlob(files.map((f) => ({ name: f.name, content: f.content })));
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -406,6 +426,26 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'defense' && (
+            <ServerDefensePanel
+              authToken={authToken}
+              operatorRole={operatorRole}
+              whitelistText={whitelistText}
+              maxretry={fail2banPolicy.maxretry}
+              bantime={fail2banPolicy.bantime}
+              findtime={fail2banPolicy.findtime}
+              edgeOptions={edgeOptions}
+              onChangeEdgeOptions={setEdgeOptions}
+            />
+          )}
+
+          {activeTab === 'maintenance' && (
+            <ServerMaintenance
+              sshPort={sshPort}
+              onChangeSshPort={setSshPort}
+            />
+          )}
+
           {activeTab === 'config' && (
             <ConfigWhitelist
               config={config}
@@ -428,12 +468,17 @@ export default function App() {
             <DeploymentBundle
               config={config}
               whitelistText={whitelistText}
+              fail2ban={fail2banPolicy}
+              edgeOptions={{ sshPort, ...edgeOptions }}
               onDownloadZip={handleDownloadZip}
             />
           )}
 
           {activeTab === 'admin' && operatorRole === 'admin' && (
-            <AdminAccessPanel authToken={authToken} />
+            <AdminAccessPanel
+              authToken={authToken}
+              onFail2BanSync={setFail2banPolicy}
+            />
           )}
         </main>
       </div>

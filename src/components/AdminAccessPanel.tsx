@@ -1,23 +1,35 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Ban,
+  Check,
   CheckCircle2,
+  Copy,
   Download,
   Eye,
   EyeOff,
   RefreshCw,
+  Save,
   Search,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   UserPlus,
   Users,
   XCircle,
 } from 'lucide-react';
+import { buildJailLocal } from '../lib/codeBundle';
 import { formatTime } from '../lib/firewallEngine';
+
+export interface Fail2BanConfig {
+  bantime: string;
+  findtime: string;
+  maxretry: number;
+}
 
 interface AdminAccessPanelProps {
   authToken: string;
+  onFail2BanSync?: (policy: Fail2BanConfig) => void;
 }
 
 interface OperatorRow {
@@ -59,10 +71,12 @@ interface BlockedIpEntry {
   reason: string;
   blockedBy: string;
   blockedAt: number;
+  expiresAt: number | null;
 }
 
 interface HitResponse {
   currentAdminIp: string;
+  fail2ban: Fail2BanConfig;
   summary: {
     totalRequests: number;
     uniqueIps: number;
@@ -74,7 +88,10 @@ interface HitResponse {
   blockedIps: BlockedIpEntry[];
 }
 
-export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({ authToken }) => {
+export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({
+  authToken,
+  onFail2BanSync,
+}) => {
   const [operators, setOperators] = useState<OperatorRow[]>([]);
   const [hitsData, setHitsData] = useState<HitResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -87,6 +104,15 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({ authToken })
   const [showPassword, setShowPassword] = useState<boolean>(false);
   const [creating, setCreating] = useState<boolean>(false);
   const [createFeedback, setCreateFeedback] = useState<string | null>(null);
+
+  // Fail2Ban auto-ban policy form
+  const [bantimeInput, setBantimeInput] = useState<string>('1d');
+  const [findtimeInput, setFindtimeInput] = useState<string>('10m');
+  const [maxretryInput, setMaxretryInput] = useState<string>('3');
+  const [policyDirty, setPolicyDirty] = useState<boolean>(false);
+  const [savingPolicy, setSavingPolicy] = useState<boolean>(false);
+  const [policyFeedback, setPolicyFeedback] = useState<string | null>(null);
+  const [copiedJail, setCopiedJail] = useState<boolean>(false);
 
   // Hit tracker filters & view
   const [hitTab, setHitTab] = useState<'ips' | 'stream' | 'blocked'>('ips');
@@ -113,13 +139,21 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({ authToken })
       const hitJson = (await hitRes.json()) as HitResponse;
       setOperators(opJson.operators);
       setHitsData(hitJson);
+      if (hitJson.fail2ban) {
+        onFail2BanSync?.(hitJson.fail2ban);
+        if (!policyDirty) {
+          setBantimeInput(hitJson.fail2ban.bantime);
+          setFindtimeInput(hitJson.fail2ban.findtime);
+          setMaxretryInput(String(hitJson.fail2ban.maxretry));
+        }
+      }
       setError(null);
     } catch {
       setError('Unable to reach server.');
     } finally {
       setLoading(false);
     }
-  }, [authToken]);
+  }, [authToken, onFail2BanSync, policyDirty]);
 
   useEffect(() => {
     void fetchAdminData();
@@ -259,6 +293,72 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({ authToken })
       }
     } catch {
       setError('Failed to clear hit history.');
+    }
+  };
+
+  const handleSaveFail2Ban = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setPolicyFeedback(null);
+
+    const parsedRetry = Number(maxretryInput.trim());
+    if (!Number.isInteger(parsedRetry) || parsedRetry < 1 || parsedRetry > 1000) {
+      setError('maxretry must be a whole number between 1 and 1000.');
+      return;
+    }
+
+    setSavingPolicy(true);
+    try {
+      const res = await fetch('/api/admin/fail2ban', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          bantime: bantimeInput.trim(),
+          findtime: findtimeInput.trim(),
+          maxretry: parsedRetry,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        fail2ban?: Fail2BanConfig;
+      };
+      if (!res.ok || !data.fail2ban) {
+        setError(data.error || 'Could not update auto-ban policy.');
+        return;
+      }
+
+      setBantimeInput(data.fail2ban.bantime);
+      setFindtimeInput(data.fail2ban.findtime);
+      setMaxretryInput(String(data.fail2ban.maxretry));
+      setPolicyDirty(false);
+      onFail2BanSync?.(data.fail2ban);
+      setPolicyFeedback(
+        `Policy saved: bantime=${data.fail2ban.bantime}, findtime=${data.fail2ban.findtime}, maxretry=${data.fail2ban.maxretry}.`
+      );
+      await fetchAdminData();
+    } catch {
+      setError('Unable to reach server.');
+    } finally {
+      setSavingPolicy(false);
+    }
+  };
+
+  const handleCopyJailLocal = async () => {
+    const parsedRetry = Number(maxretryInput.trim());
+    const content = buildJailLocal(
+      bantimeInput.trim() || '1d',
+      findtimeInput.trim() || '10m',
+      Number.isInteger(parsedRetry) && parsedRetry > 0 ? parsedRetry : 3
+    );
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopiedJail(true);
+      window.setTimeout(() => setCopiedJail(false), 2000);
+    } catch {
+      // Clipboard fallback ignored if blocked
     }
   };
 
@@ -527,6 +627,123 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({ authToken })
         </div>
       </div>
 
+      {/* Auto-Ban Policy ([DEFAULT]) */}
+      <div className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <SlidersHorizontal className="h-4 w-4 text-slate-700 dark:text-slate-300" />
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Auto-Ban Policy (<span className="font-mono text-sm">[DEFAULT]</span>)
+              </h2>
+            </div>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Automatically bans non-loopback IPs after repeated login failures or unauthorized admin probes within the tracking window.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleCopyJailLocal}
+            className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+          >
+            {copiedJail ? (
+              <>
+                <Check className="h-3.5 w-3.5 text-emerald-600" />
+                <span>Copied jail.local</span>
+              </>
+            ) : (
+              <>
+                <Copy className="h-3.5 w-3.5" />
+                <span>Copy jail.local</span>
+              </>
+            )}
+          </button>
+        </div>
+
+        <form onSubmit={handleSaveFail2Ban} className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-4 md:items-end">
+          <div>
+            <label className="block font-mono text-xs font-medium text-slate-700 dark:text-slate-300">
+              bantime
+            </label>
+            <input
+              type="text"
+              value={bantimeInput}
+              onChange={(e) => {
+                setBantimeInput(e.target.value);
+                setPolicyDirty(true);
+                setPolicyFeedback(null);
+              }}
+              placeholder="1d"
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-slate-400 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+            />
+            <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+              Block duration (<code className="font-mono">-1</code> for permanent)
+            </p>
+          </div>
+
+          <div>
+            <label className="block font-mono text-xs font-medium text-slate-700 dark:text-slate-300">
+              findtime
+            </label>
+            <input
+              type="text"
+              value={findtimeInput}
+              onChange={(e) => {
+                setFindtimeInput(e.target.value);
+                setPolicyDirty(true);
+                setPolicyFeedback(null);
+              }}
+              placeholder="10m"
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-slate-400 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+            />
+            <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+              Time window to count hits (<code className="font-mono">10s</code>–<code className="font-mono">7d</code>)
+            </p>
+          </div>
+
+          <div>
+            <label className="block font-mono text-xs font-medium text-slate-700 dark:text-slate-300">
+              maxretry
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={1000}
+              value={maxretryInput}
+              onChange={(e) => {
+                setMaxretryInput(e.target.value);
+                setPolicyDirty(true);
+                setPolicyFeedback(null);
+              }}
+              placeholder="3"
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 tabular-nums focus:border-slate-400 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+            />
+            <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+              Max hits/attempts before blocking
+            </p>
+          </div>
+
+          <div className="md:pb-5">
+            <button
+              type="submit"
+              disabled={savingPolicy}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-md bg-slate-900 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-slate-200"
+            >
+              <Save className="h-3.5 w-3.5" />
+              <span>{savingPolicy ? 'Saving...' : 'Save Policy'}</span>
+            </button>
+          </div>
+        </form>
+
+        {policyFeedback && (
+          <div className="mt-3 flex items-center gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            <span>{policyFeedback}</span>
+          </div>
+        )}
+      </div>
+
       {/* Live Server IP Hit Tracker */}
       <div className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-wrap items-center justify-between gap-4">
@@ -769,7 +986,8 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({ authToken })
                     <th className="py-2 pr-4 font-medium">Blocked IP</th>
                     <th className="py-2 pr-4 font-medium">Reason</th>
                     <th className="py-2 pr-4 font-medium">Blocked By</th>
-                    <th className="py-2 pr-4 font-medium">Timestamp</th>
+                    <th className="py-2 pr-4 font-medium">Blocked At</th>
+                    <th className="py-2 pr-4 font-medium">Expires</th>
                     <th className="py-2 text-right font-medium">Action</th>
                   </tr>
                 </thead>
@@ -786,6 +1004,17 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({ authToken })
                       <td className="py-2 pr-4 font-mono text-slate-600 dark:text-slate-300">{b.blockedBy}</td>
                       <td className="py-2 pr-4 font-mono whitespace-nowrap text-slate-500 dark:text-slate-400 tabular-nums">
                         {formatTime(b.blockedAt)}
+                      </td>
+                      <td className="py-2 pr-4 font-mono whitespace-nowrap tabular-nums">
+                        {b.expiresAt === null ? (
+                          <span className="font-medium text-red-700 dark:text-red-400">
+                            Permanent (-1)
+                          </span>
+                        ) : (
+                          <span className="text-slate-500 dark:text-slate-400">
+                            {formatTime(b.expiresAt)}
+                          </span>
+                        )}
                       </td>
                       <td className="py-2 text-right">
                         <button
