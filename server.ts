@@ -504,10 +504,10 @@ function recordServerHit(
 
   const existing = ipHitStats.get(ip);
   const isAuthFail = (reqPath === '/api/auth/login' || reqPath === '/api/auth/setup') && status === 401;
-  const isUnauthorizedAdmin = reqPath.startsWith('/api/admin') && (status === 401 || status === 403);
+  const isApi401403 = reqPath.startsWith('/api') && (status === 401 || status === 403);
   const isRateLimit = status === 429;
 
-  if (!blocked && (isAuthFail || isUnauthorizedAdmin)) {
+  if (!blocked && isApi401403) {
     recordFail2BanRetry(ip, now);
   }
 
@@ -657,6 +657,11 @@ async function startServer(): Promise<void> {
   });
 
   app.use(express.json({ limit: '16kb', strict: true }));
+
+  // Lightweight health endpoint for Nginx upstream & burst verification tests
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true });
+  });
 
   // Auth configuration status (never exposes credentials)
   app.get('/api/auth/status', (_req: Request, res: Response) => {

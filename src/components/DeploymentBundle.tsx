@@ -7,7 +7,7 @@ interface DeploymentBundleProps {
   config: FirewallConfig;
   whitelistText: string;
   fail2ban?: { bantime: string; findtime: string; maxretry: number };
-  edgeOptions?: { sshPort?: number; rps?: number; burst?: number; authRpm?: number };
+  edgeOptions?: { sshPort?: number; rps?: number; burst?: number; authRpm?: number; upstreamPort?: number };
   onDownloadZip: () => void;
 }
 

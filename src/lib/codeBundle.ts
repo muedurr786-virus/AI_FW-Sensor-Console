@@ -742,6 +742,13 @@ joblib>=1.4.0
 scapy>=2.5.0
 `;
 
+export function buildNginx401403Filter(): string {
+  return `[Definition]
+failregex = ^<HOST> - \\S+ \\[.*\\] "(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS) .*" (?:401|403) \\d+
+ignoreregex =
+`;
+}
+
 export function buildJailLocal(
   bantime = '1d',
   findtime = '10m',
@@ -762,6 +769,15 @@ backend  = %(sshd_backend)s
 bantime  = ${bantime}
 findtime = ${findtime}
 maxretry = ${maxretry}
+
+[nginx-401-403]
+enabled  = true
+port     = http,https
+filter   = nginx-401-403
+logpath  = /var/log/nginx/access.log
+maxretry = ${maxretry}
+findtime = ${findtime}
+bantime  = ${bantime}
 
 [nginx-http-auth]
 enabled  = true
@@ -803,33 +819,53 @@ maxretry = ${maxretry}
 `;
 }
 
-export function buildNginxEdgeWaf(rps = 10, burst = 20, authRpm = 3): string {
+export function buildNginxEdgeWaf(
+  rps = 10,
+  burst = 20,
+  authRpm = 3,
+  upstreamPort = 8000
+): string {
   return `# Website & API Edge Rate Limiting + DDoS Mitigation (/etc/nginx/conf.d/ai_fw_edge.conf)
 # Drops excessive hits and auth brute-force bursts before requests reach your app server.
 
-limit_req_zone $binary_remote_addr zone=api_edge:10m rate=${rps}r/s;
+limit_req_zone $binary_remote_addr zone=api_limit:10m rate=${rps}r/s;
 limit_req_zone $binary_remote_addr zone=auth_strict:10m rate=${authRpm}r/m;
 limit_conn_zone $binary_remote_addr zone=conn_per_ip:10m;
+limit_req_status 429;
 
 server {
+    listen 80;
     listen 443 ssl http2;
     server_name _;
 
     # Connection flood cap
     limit_conn conn_per_ip 25;
-    limit_req_status 429;
 
     # Strict brute-force shield for login / admin / token routes
     location ~ ^/(api/auth|login|wp-login\\.php|admin) {
         limit_req zone=auth_strict burst=3 nodelay;
-        proxy_pass http://127.0.0.1:3000;
+        proxy_pass http://127.0.0.1:${upstreamPort};
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     }
 
-    # General API & web traffic burst smoothing
+    # Protected API endpoint burst rate limiting (rate=${rps}r/s, burst=${burst})
+    location /api/ {
+        limit_req zone=api_limit burst=${burst} nodelay;
+
+        proxy_pass http://127.0.0.1:${upstreamPort};
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
+    # General web traffic
     location / {
-        limit_req zone=api_edge burst=${burst} nodelay;
-        proxy_pass http://127.0.0.1:3000;
+        limit_req zone=api_limit burst=${burst} nodelay;
+        proxy_pass http://127.0.0.1:${upstreamPort};
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     }
 }
@@ -1032,13 +1068,14 @@ export function buildCodeBundle(
   config: FirewallConfig,
   whitelistText: string,
   fail2ban?: { bantime: string; findtime: string; maxretry: number },
-  edgeOptions?: { sshPort?: number; rps?: number; burst?: number; authRpm?: number }
+  edgeOptions?: { sshPort?: number; rps?: number; burst?: number; authRpm?: number; upstreamPort?: number }
 ): BundleFile[] {
   const f2b = fail2ban ?? { bantime: '1d', findtime: '10m', maxretry: 3 };
   const sshPort = edgeOptions?.sshPort ?? 2222;
   const rps = edgeOptions?.rps ?? 10;
   const burst = edgeOptions?.burst ?? 20;
   const authRpm = edgeOptions?.authRpm ?? 3;
+  const upstreamPort = edgeOptions?.upstreamPort ?? 8000;
 
   return [
     {
@@ -1082,23 +1119,32 @@ export function buildCodeBundle(
       content: whitelistText.endsWith('\n') ? whitelistText : whitelistText + '\n',
     },
     {
+      name: 'nginx-401-403.conf',
+      language: 'ini',
+      summary: 'Fail2Ban filter (/etc/fail2ban/filter.d/nginx-401-403.conf) catching HTTP 401/403 access probes.',
+      fixesApplied: [
+        'Matches GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS requests returning 401 or 403 in access.log',
+      ],
+      content: buildNginx401403Filter(),
+    },
+    {
       name: 'jail.local',
       language: 'ini',
-      summary: 'Fail2Ban multi-service policy (SSH, Nginx, Apache, FTP, Console) with bantime, findtime, maxretry.',
+      summary: 'Fail2Ban multi-service policy (SSH, Nginx 401/403, Apache, FTP, Console) with bantime, findtime, maxretry.',
       fixesApplied: [
         'Added [DEFAULT] bantime / findtime / maxretry rules with permanent (-1) support',
-        'Added [sshd], [nginx-http-auth], [nginx-limit-req], [apache-auth], and [vsftpd] jails',
+        'Added [nginx-401-403], [sshd], [nginx-http-auth], [nginx-limit-req], [apache-auth], and [vsftpd] jails',
       ],
       content: buildJailLocal(f2b.bantime, f2b.findtime, f2b.maxretry, sshPort),
     },
     {
       name: 'nginx-edge-waf.conf',
       language: 'nginx',
-      summary: 'Nginx reverse-proxy rate limiter & DDoS burst shield blocking abusive traffic before your app server.',
+      summary: 'Nginx reverse-proxy rate limiter (api_limit, burst, 429) protecting /api/ before upstream delivery.',
       fixesApplied: [
-        'Added per-IP connection cap, API burst zone, and strict login/admin rate limits',
+        'Configured limit_req_zone api_limit, limit_req_status 429, Host/X-Real-IP/X-Forwarded-For headers',
       ],
-      content: buildNginxEdgeWaf(rps, burst, authRpm),
+      content: buildNginxEdgeWaf(rps, burst, authRpm, upstreamPort),
     },
     {
       name: 'win_fail2ban.ps1',

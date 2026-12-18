@@ -7,19 +7,25 @@ import {
   Download,
   Globe,
   Monitor,
+  Play,
   Plus,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Terminal,
 } from 'lucide-react';
-import { buildNginxEdgeWaf, buildWindowsFail2BanPs1 } from '../lib/codeBundle';
+import {
+  buildNginx401403Filter,
+  buildNginxEdgeWaf,
+  buildWindowsFail2BanPs1,
+} from '../lib/codeBundle';
 import { formatTime, isWhitelisted } from '../lib/firewallEngine';
 
 export interface EdgeDefenseOptions {
   rps: number;
   burst: number;
   authRpm: number;
+  upstreamPort: number;
 }
 
 interface ServerDefensePanelProps {
@@ -114,10 +120,11 @@ const SERVICE_META: Record<
     sampleDetail: 'Failed password for invalid user admin port 22 ssh2',
   },
   Nginx: {
-    logPathLinux: '/var/log/nginx/error.log',
-    logPathWindows: 'C:\\nginx\\logs\\error.log',
+    logPathLinux: '/var/log/nginx/access.log (nginx-401-403)',
+    logPathWindows: 'C:\\nginx\\logs\\access.log',
     sampleIp: '198.51.100.72',
-    sampleDetail: 'limiting requests, excess: 21.400 by zone "auth_strict" /api/auth/login',
+    sampleDetail:
+      '198.51.100.72 - - [18/Dec/2026:07:01:46 +0000] "POST /api/auth/login HTTP/1.1" 401 128',
   },
   Apache: {
     logPathLinux: '/var/log/apache2/error.log',
@@ -169,6 +176,14 @@ export const ServerDefensePanel: React.FC<ServerDefensePanelProps> = ({
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [burstRunning, setBurstRunning] = useState<boolean>(false);
+  const [burstResult, setBurstResult] = useState<{
+    total: number;
+    liveOk: number;
+    live429: number;
+    nginxSimulatedOk: number;
+    nginxSimulated429: number;
+  } | null>(null);
 
   const fetchDefenseState = useCallback(async () => {
     if (operatorRole !== 'admin') return;
@@ -387,14 +402,68 @@ export const ServerDefensePanel: React.FC<ServerDefensePanelProps> = ({
   };
 
   const nginxConfigPreview = useMemo(
-    () => buildNginxEdgeWaf(edgeOptions.rps, edgeOptions.burst, edgeOptions.authRpm),
+    () =>
+      buildNginxEdgeWaf(
+        edgeOptions.rps,
+        edgeOptions.burst,
+        edgeOptions.authRpm,
+        edgeOptions.upstreamPort
+      ),
     [edgeOptions]
+  );
+
+  const nginxFilterDeploySnippet = useMemo(
+    () => `sudo tee /etc/fail2ban/filter.d/nginx-401-403.conf > /dev/null <<'EOF'
+${buildNginx401403Filter().trimEnd()}
+EOF
+sudo tee -a /etc/fail2ban/jail.local > /dev/null <<'EOF'
+
+[nginx-401-403]
+enabled  = true
+port     = http,https
+filter   = nginx-401-403
+logpath  = /var/log/nginx/access.log
+maxretry = ${maxretry}
+findtime = ${findtime}
+bantime  = ${bantime}
+EOF
+sudo systemctl restart fail2ban
+sudo fail2ban-client status nginx-401-403`,
+    [maxretry, findtime, bantime]
   );
 
   const windowsScriptPreview = useMemo(
     () => buildWindowsFail2BanPs1(maxretry, 10, bantime === '-1' ? -1 : 24),
     [maxretry, bantime]
   );
+
+  const handleRunHealthBurstTest = async () => {
+    setBurstRunning(true);
+    setError(null);
+    const total = 35;
+    try {
+      const statuses = await Promise.all(
+        Array.from({ length: total }, () =>
+          fetch('/api/health')
+            .then((r) => r.status)
+            .catch(() => 0)
+        )
+      );
+      const liveOk = statuses.filter((s) => s === 200).length;
+      const live429 = statuses.filter((s) => s === 429).length;
+      // Under concurrent wave (~0.1s), Nginx leaky-bucket allows burst + ceil(0.1 * rps) then returns 429
+      const nginxCapacity = Math.min(total, edgeOptions.burst + Math.max(1, Math.round(edgeOptions.rps * 0.1)));
+      setBurstResult({
+        total,
+        liveOk,
+        live429,
+        nginxSimulatedOk: nginxCapacity,
+        nginxSimulated429: total - nginxCapacity,
+      });
+    } finally {
+      setBurstRunning(false);
+    }
+  };
 
   const handleCopy = async (id: string, text: string) => {
     try {
@@ -788,7 +857,7 @@ export const ServerDefensePanel: React.FC<ServerDefensePanelProps> = ({
             </button>
           </div>
 
-          <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                 API Rate (req/sec)
@@ -843,31 +912,103 @@ export const ServerDefensePanel: React.FC<ServerDefensePanelProps> = ({
                 className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 tabular-nums focus:border-slate-400 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
               />
             </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Upstream Port
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={65535}
+                value={edgeOptions.upstreamPort}
+                onChange={(e) =>
+                  onChangeEdgeOptions({
+                    ...edgeOptions,
+                    upstreamPort: Math.min(65535, Math.max(1, Number(e.target.value) || 8000)),
+                  })
+                }
+                className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 tabular-nums focus:border-slate-400 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+              />
+            </div>
           </div>
 
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-3 dark:border-slate-800">
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
             <div className="text-xs text-slate-600 dark:text-slate-300">
               Live server burst cap:{' '}
               <span className="font-mono font-medium tabular-nums">
                 {policy.maxHitsPer10s} req / 10s
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => void updatePolicy({ edgeBurstEnabled: !policy.edgeBurstEnabled })}
-              className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                policy.edgeBurstEnabled
-                  ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-                  : 'bg-slate-200 text-slate-700 hover:bg-slate-300 dark:bg-slate-800 dark:text-slate-300'
-              }`}
-            >
-              Server Burst Shield: {policy.edgeBurstEnabled ? 'Active' : 'Paused'}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={burstRunning}
+                onClick={handleRunHealthBurstTest}
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+              >
+                <Play className="h-3 w-3" />
+                <span>{burstRunning ? 'Sending 35...' : 'Test 35x /api/health Burst'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void updatePolicy({ edgeBurstEnabled: !policy.edgeBurstEnabled })}
+                className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  policy.edgeBurstEnabled
+                    ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                    : 'bg-slate-200 text-slate-700 hover:bg-slate-300 dark:bg-slate-800 dark:text-slate-300'
+                }`}
+              >
+                Server Burst Shield: {policy.edgeBurstEnabled ? 'Active' : 'Paused'}
+              </button>
+            </div>
           </div>
+
+          {burstResult && (
+            <div className="mt-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300">
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums">
+                <span>
+                  Live /api/health ({burstResult.total} req): {burstResult.liveOk} x 200 OK ·{' '}
+                  {burstResult.live429} x 429
+                </span>
+                <span className="text-amber-700 dark:text-amber-400">
+                  Nginx api_limit ({edgeOptions.rps}r/s, burst={edgeOptions.burst}):{' '}
+                  {burstResult.nginxSimulatedOk} x 200 · {burstResult.nginxSimulated429} x 429
+                </span>
+              </div>
+            </div>
+          )}
 
           <pre className="mt-3 max-h-56 overflow-auto rounded-md bg-slate-50 p-3 font-mono text-[11px] leading-5 text-slate-800 dark:bg-slate-950 dark:text-slate-200">
             {nginxConfigPreview}
           </pre>
+
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
+            <code className="truncate font-mono">
+              sudo nginx -t && sudo systemctl reload nginx · seq 1 35 /api/health
+            </code>
+            <button
+              type="button"
+              onClick={() =>
+                handleCopy(
+                  'nginx-test',
+                  `sudo nginx -t\nsudo systemctl reload nginx\nfor i in $(seq 1 35); do curl -s -o /dev/null -w "%{http_code}\\n" http://127.0.0.1/api/health; done`
+                )
+              }
+              className="inline-flex items-center gap-1 font-medium text-slate-700 hover:text-slate-900 dark:text-slate-300 dark:hover:text-slate-100 whitespace-nowrap shrink-0"
+            >
+              {copiedId === 'nginx-test' ? (
+                <>
+                  <Check className="h-3 w-3 text-emerald-600" />
+                  <span>Copied CLI test</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3 w-3" />
+                  <span>Copy CLI verify</span>
+                </>
+              )}
+            </button>
+          </div>
         </div>
 
         {/* Right: Windows Server Fail2Ban */}
@@ -924,6 +1065,42 @@ export const ServerDefensePanel: React.FC<ServerDefensePanelProps> = ({
             {windowsScriptPreview}
           </pre>
         </div>
+      </div>
+
+      {/* 04. Fail2Ban Nginx 401/403 Filter & Jail Provisioning */}
+      <div className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Fail2Ban Nginx 401/403 Filter (<span className="font-mono text-sm">nginx-401-403.conf</span>)
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Bans clients hitting HTTP 401 or 403 {maxretry} times in {findtime} on{' '}
+              <code className="font-mono">/var/log/nginx/access.log</code>.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => handleCopy('f2b-nginx-401', nginxFilterDeploySnippet)}
+            className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+          >
+            {copiedId === 'f2b-nginx-401' ? (
+              <>
+                <Check className="h-3.5 w-3.5 text-emerald-600" />
+                <span>Copied Setup Commands</span>
+              </>
+            ) : (
+              <>
+                <Copy className="h-3.5 w-3.5" />
+                <span>Copy Filter & Jail Setup</span>
+              </>
+            )}
+          </button>
+        </div>
+
+        <pre className="mt-3 overflow-x-auto rounded-md bg-slate-50 p-3 font-mono text-[11px] leading-5 text-slate-800 dark:bg-slate-950 dark:text-slate-200">
+          {nginxFilterDeploySnippet}
+        </pre>
       </div>
     </div>
   );

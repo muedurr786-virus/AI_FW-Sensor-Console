@@ -97,6 +97,7 @@ export default function App() {
     rps: 10,
     burst: 20,
     authRpm: 3,
+    upstreamPort: 8000,
   });
 
   const refreshAuthStatus = async () => {
