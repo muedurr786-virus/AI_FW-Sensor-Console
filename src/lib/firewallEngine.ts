@@ -370,3 +370,72 @@ export function runOfflineSelfTest(config: FirewallConfig, whitelistText: string
 
   return results;
 }
+
+function clampInt(val: unknown, fallback: number, min: number, max: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(val)));
+}
+
+function clampFloat(val: unknown, fallback: number, min: number, max: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.min(max, Math.max(min, val));
+}
+
+function sanitizeSafeText(val: unknown, fallback: string, pattern: RegExp, maxLen = 64): string {
+  if (typeof val !== 'string') return fallback;
+  const trimmed = val.trim();
+  if (trimmed.length === 0 || trimmed.length > maxLen || !pattern.test(trimmed)) return fallback;
+  return trimmed;
+}
+
+export function sanitizeConfig(raw: unknown): FirewallConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...DEFAULT_CONFIG, scan: { ...DEFAULT_CONFIG.scan } };
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawScan =
+    obj.scan && typeof obj.scan === 'object' && !Array.isArray(obj.scan)
+      ? (obj.scan as Record<string, unknown>)
+      : {};
+
+  return {
+    iface:
+      typeof obj.iface === 'string' && /^[a-zA-Z0-9._-]{1,32}$/.test(obj.iface.trim())
+        ? obj.iface.trim()
+        : null,
+    bpf: sanitizeSafeText(obj.bpf, DEFAULT_CONFIG.bpf, /^[a-zA-Z0-9 .:_/()-]+$/, 128),
+    window_sec: clampInt(obj.window_sec, DEFAULT_CONFIG.window_sec, 1, 300),
+    flow_idle_sec: clampInt(obj.flow_idle_sec, DEFAULT_CONFIG.flow_idle_sec, 10, 3600),
+    min_packets: clampInt(obj.min_packets, DEFAULT_CONFIG.min_packets, 1, 1000),
+    confidence: clampFloat(obj.confidence, DEFAULT_CONFIG.confidence, 0.5, 0.9999),
+    block_seconds: clampInt(obj.block_seconds, DEFAULT_CONFIG.block_seconds, 10, 86400),
+    max_blocks_per_min: clampInt(obj.max_blocks_per_min, DEFAULT_CONFIG.max_blocks_per_min, 1, 60),
+    max_active_blocks: clampInt(obj.max_active_blocks, DEFAULT_CONFIG.max_active_blocks, 1, 1000),
+    max_flows: clampInt(obj.max_flows, DEFAULT_CONFIG.max_flows, 100, 100000),
+    max_scan_trackers: clampInt(obj.max_scan_trackers, DEFAULT_CONFIG.max_scan_trackers, 100, 100000),
+    max_log_mb: clampInt(obj.max_log_mb, DEFAULT_CONFIG.max_log_mb, 1, 100),
+    alert_cooldown_sec: clampInt(obj.alert_cooldown_sec, DEFAULT_CONFIG.alert_cooldown_sec, 1, 3600),
+    feature_clip_max: clampFloat(obj.feature_clip_max, DEFAULT_CONFIG.feature_clip_max, 1e3, 1e12),
+    require_model_hash:
+      typeof obj.require_model_hash === 'boolean'
+        ? obj.require_model_hash
+        : DEFAULT_CONFIG.require_model_hash,
+    log_file: sanitizeSafeText(obj.log_file, DEFAULT_CONFIG.log_file, /^[a-zA-Z0-9._-]+$/),
+    model_path: sanitizeSafeText(obj.model_path, DEFAULT_CONFIG.model_path, /^[a-zA-Z0-9._-]+$/),
+    model_hash_path: sanitizeSafeText(
+      obj.model_hash_path,
+      DEFAULT_CONFIG.model_hash_path,
+      /^[a-zA-Z0-9._-]+$/
+    ),
+    whitelist_file: sanitizeSafeText(
+      obj.whitelist_file,
+      DEFAULT_CONFIG.whitelist_file,
+      /^[a-zA-Z0-9._-]+$/
+    ),
+    scan: {
+      syn: clampInt(rawScan.syn, DEFAULT_CONFIG.scan.syn, 5, 10000),
+      ports: clampInt(rawScan.ports, DEFAULT_CONFIG.scan.ports, 2, 65535),
+      window: clampInt(rawScan.window, DEFAULT_CONFIG.scan.window, 5, 3600),
+    },
+  };
+}

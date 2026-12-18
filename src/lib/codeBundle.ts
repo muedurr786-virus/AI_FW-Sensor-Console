@@ -21,13 +21,17 @@ Safety rails:
 """
 import argparse
 import hashlib
+import hmac
+import io
 import ipaddress
 import json
 import math
 import os
 import platform
+import re
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -62,9 +66,24 @@ DEFAULT_CONFIG = {
 }
 
 
+def is_safe_file(path):
+    """Reject symlinks outside regular files or world-writable files."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        print(f"[!] refusing non-regular file / symlink: {path}")
+        return False
+    if os.name != "nt" and (st.st_mode & stat.S_IWOTH):
+        print(f"[!] refusing world-writable file (chmod o-w): {path}")
+        return False
+    return True
+
+
 def load_config(path):
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
-    if os.path.exists(path):
+    if os.path.exists(path) and is_safe_file(path):
         try:
             with open(path, encoding="utf-8") as fh:
                 user = json.load(fh)
@@ -97,6 +116,7 @@ flows, f_lock = {}, threading.Lock()
 scan = defaultdict(lambda: {"syns": deque(), "ports": set()})
 blocked, block_times = {}, deque()
 last_alert = {}
+state_lock = threading.Lock()
 fw_lock = threading.Lock()
 stop = threading.Event()
 stats = defaultdict(int)
@@ -113,7 +133,8 @@ def log(kind, **kw):
     try:
         if os.path.exists(path) and os.path.getsize(path) > CFG["max_log_mb"] * 1_000_000:
             os.replace(path, path + ".1")
-        with open(path, "a", encoding="utf-8") as f:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o640)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(line + "\\n")
     except OSError as e:
         print(f"[!] log write failed: {e}")
@@ -133,12 +154,13 @@ def primary_ip():
 
 def load_whitelist():
     WHITELIST_NETS.clear()
-    WHITELIST_NETS.append(ipaddress.ip_network("127.0.0.0/8"))
+    for protected in ("127.0.0.0/8", "0.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4"):
+        WHITELIST_NETS.append(ipaddress.ip_network(protected))
     me = primary_ip()
     if me:
         WHITELIST_NETS.append(ipaddress.ip_network(f"{me}/32"))
     wl = apath(CFG["whitelist_file"])
-    if os.path.exists(wl):
+    if os.path.exists(wl) and is_safe_file(wl):
         with open(wl, encoding="utf-8") as fh:
             for line in fh:
                 line = line.split("#")[0].strip()
@@ -163,40 +185,55 @@ def whitelisted(ip):
     return WL_CACHE[ip]
 
 
-# ---------------- model integrity ----------------
-def sha256_file(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+# ---------------- model integrity (TOCTOU-safe) ----------------
+def load_verified_model_bytes():
+    """Read model.pkl once, verify SHA-256 in constant time, and return bytes."""
+    model_file = apath(CFG["model_path"])
+    hash_file = apath(CFG["model_hash_path"])
+    if not os.path.exists(model_file) or not is_safe_file(model_file):
+        return None
+    if not os.path.exists(hash_file) or not is_safe_file(hash_file):
+        if CFG["require_model_hash"]:
+            print("[!] model.sha256 missing or unsafe -> refusing to load model")
+            return None
+        with open(model_file, "rb") as fh:
+            return fh.read()
+    with open(hash_file, encoding="utf-8") as fh:
+        expected = fh.read().split()[0].strip().lower()
+    with open(model_file, "rb") as fh:
+        raw_bytes = fh.read()
+    actual = hashlib.sha256(raw_bytes).hexdigest()
+    if not hmac.compare_digest(actual, expected):
+        print(f"[!] MODEL HASH MISMATCH ({actual[:12]}... != {expected[:12]}...) -> refusing to load")
+        return None
+    return raw_bytes
 
 
 def model_integrity_ok():
-    model_file = apath(CFG["model_path"])
-    hash_file = apath(CFG["model_hash_path"])
-    if not os.path.exists(model_file):
-        return False
-    if not os.path.exists(hash_file):
-        if CFG["require_model_hash"]:
-            print("[!] model.sha256 missing -> refusing to load model (run train_model.py; it writes the hash)")
-            return False
-        return True
-    with open(hash_file, encoding="utf-8") as fh:
-        expected = fh.read().split()[0].strip().lower()
-    actual = sha256_file(model_file)
-    if actual != expected:
-        print(f"[!] MODEL HASH MISMATCH ({actual[:12]}... != {expected[:12]}...) -> refusing to load")
-        return False
-    return True
+    return load_verified_model_bytes() is not None
 
 
 # ---------------- validation ----------------
 def valid_ip(ip):
     try:
-        return isinstance(ipaddress.ip_address(ip), ipaddress.IPv4Address)
+        addr = ipaddress.ip_address(ip)
+        return (
+            isinstance(addr, ipaddress.IPv4Address)
+            and not addr.is_loopback
+            and not addr.is_multicast
+            and not addr.is_unspecified
+            and not addr.is_link_local
+        )
     except ValueError:
         return False
+
+
+def safe_iface(val):
+    if val is None:
+        return None
+    if isinstance(val, str) and re.fullmatch(r"[a-zA-Z0-9._-]{1,32}", val):
+        return val
+    raise ValueError(f"invalid interface name: {val}")
 
 
 def run_cmd(cmd):
@@ -214,6 +251,9 @@ def apply_block(ip):
         return False
     with fw_lock:
         if IS_LINUX:
+            exists = run_cmd(["iptables", "-C", CHAIN, "-s", ip, "-j", "DROP"])
+            if exists is not None and exists.returncode == 0:
+                return True
             r = run_cmd(["iptables", "-I", CHAIN, "1", "-s", ip, "-j", "DROP"])
         else:
             r = run_cmd([
@@ -230,7 +270,8 @@ def apply_block(ip):
 def lift_block(ip):
     if not valid_ip(ip):
         return
-    blocked.pop(ip, None)
+    with state_lock:
+        blocked.pop(ip, None)
     with fw_lock:
         if IS_LINUX:
             run_cmd(["iptables", "-D", CHAIN, "-s", ip, "-j", "DROP"])
@@ -262,25 +303,27 @@ def handle_malicious(ip, reason, confidence):
         log("MALICIOUS_BUT_WHITELISTED", ip=ip, reason=reason, confidence=round(confidence, 4))
         return
     now = time.time()
-    if ip in blocked and blocked[ip] > now:
-        return
-    if ip in last_alert and now - last_alert[ip] < CFG["alert_cooldown_sec"]:
-        return  # dedupe: log-flood protection
-    last_alert[ip] = now
-    if len(last_alert) > 50000:
-        last_alert.clear()
-    while block_times and now - block_times[0] > 60:
-        block_times.popleft()
-    if len(block_times) >= CFG["max_blocks_per_min"]:
-        log("RATE_LIMITED", ip=ip, reason=reason)
-        return
-    if len(blocked) >= CFG["max_active_blocks"]:
-        log("CRITICAL_BLOCK_TABLE_FULL_MANUAL_REVIEW", ip=ip, reason=reason)
-        return
+    with state_lock:
+        if ip in blocked and blocked[ip] > now:
+            return
+        if ip in last_alert and now - last_alert[ip] < CFG["alert_cooldown_sec"]:
+            return  # dedupe: log-flood protection
+        last_alert[ip] = now
+        if len(last_alert) > 50000:
+            last_alert.clear()
+        while block_times and now - block_times[0] > 60:
+            block_times.popleft()
+        if len(block_times) >= CFG["max_blocks_per_min"]:
+            log("RATE_LIMITED", ip=ip, reason=reason)
+            return
+        if len(blocked) >= CFG["max_active_blocks"]:
+            log("CRITICAL_BLOCK_TABLE_FULL_MANUAL_REVIEW", ip=ip, reason=reason)
+            return
     if ARGS.enforce:
         if apply_block(ip):
-            blocked[ip] = now + CFG["block_seconds"]
-            block_times.append(now)
+            with state_lock:
+                blocked[ip] = now + CFG["block_seconds"]
+                block_times.append(now)
             t = threading.Timer(CFG["block_seconds"], lift_block, args=(ip,))
             t.daemon = True
             t.start()
@@ -444,11 +487,14 @@ def main():
             log("WHITELIST_RELOADED")
         signal.signal(signal.SIGHUP, on_sighup)
 
-    if model_integrity_ok():
+    model_bytes = load_verified_model_bytes()
+    if model_bytes is not None:
         import joblib
-        MODEL = joblib.load(apath(CFG["model_path"]))
-        with open(apath("features.json"), encoding="utf-8") as fh:
-            FEATURES = json.load(fh)
+        MODEL = joblib.load(io.BytesIO(model_bytes))
+        features_path = apath("features.json")
+        if is_safe_file(features_path):
+            with open(features_path, encoding="utf-8") as fh:
+                FEATURES = json.load(fh)
         if not FEATURES or len(FEATURES) != 11:
             print("[!] features.json mismatch -> ML disabled")
             MODEL = None
@@ -463,13 +509,14 @@ def main():
         f"| max {CFG['max_blocks_per_min']}/min | flow cap {CFG['max_flows']}"
     )
 
+    iface = safe_iface(ARGS.iface or CFG["iface"])
     fw_setup()
     threading.Thread(target=analyze, daemon=True).start()
     try:
         sniff(
             prn=on_packet,
             store=False,
-            iface=ARGS.iface or CFG["iface"],
+            iface=iface,
             filter=ARGS.bpf or CFG["bpf"],
         )
     except KeyboardInterrupt:
@@ -630,6 +677,7 @@ WantedBy=multi-user.target
 export const REPAIRED_INSTALL_SH = `#!/usr/bin/env bash
 # Installs ai-firewall as a hardened systemd service (Linux, monitor mode).
 set -euo pipefail
+umask 027
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"
 [[ $EUID -ne 0 ]] && { echo "run with sudo"; exit 1; }
 
@@ -640,6 +688,8 @@ python3 -m venv "$APP_DIR/.venv"
 id -u aifw >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin aifw
 chown -R aifw:aifw "$APP_DIR"
 chmod 750 "$APP_DIR"
+find "$APP_DIR" -maxdepth 1 -type f \\( -name "*.json" -o -name "*.txt" -o -name "*.pkl" -o -name "*.sha256" \\) -exec chmod 640 {} +
+find "$APP_DIR" -maxdepth 1 -type f \\( -name "*.py" -o -name "*.sh" \\) -exec chmod 750 {} +
 
 UNIT=/etc/systemd/system/aifirewall.service
 sed "s|/opt/ai-firewall|\${APP_DIR}|g" "$APP_DIR/aifirewall.service" > "$UNIT"
@@ -699,10 +749,10 @@ export function buildCodeBundle(config: FirewallConfig, whitelistText: string): 
       language: 'python',
       summary: 'Hardened packet sensor, 11-feature flow extractor, port-scan detector, and AI_FW iptables/netsh controller.',
       fixesApplied: [
-        'Restored __file__, __name__ == "__main__", and MODEL.classes_ dunder/trailing-underscore identifiers',
-        'Restored valid 4-space Python indentation and # section comment prefixes',
-        'Fixed list-comprehension unpack syntax ([flow_vector(f) for _, f in batch])',
-        'Protected shared scan/flows access inside f_lock during window sweeps',
+        'Restored __file__, __name__ == "__main__", and MODEL.classes_ identifiers',
+        'Eliminated model.pkl TOCTOU race via single-read io.BytesIO + hmac.compare_digest',
+        'Added symlink & world-writable checks (is_safe_file) and 0o640 log file creation',
+        'Protected special IPv4 ranges (0.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4) and guarded state with state_lock',
       ],
       content: REPAIRED_AI_FIREWALL_PY,
     },

@@ -9,12 +9,15 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
+const SESSION_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const RATE_LIMIT_MAX_ATTEMPTS = 10;
+const MAX_TRACKED_IPS = 5000;
+const MAX_REVOKED_TOKENS = 10000;
 
-// Runtime signing key (never persisted in .env.example)
+// Runtime signing key & per-boot scrypt salt for env-managed credentials
 const SESSION_SECRET = crypto.randomBytes(32);
+const ENV_HASH_SALT = crypto.randomBytes(16).toString('hex');
 
 interface ClaimedOperator {
   id: string;
@@ -36,22 +39,49 @@ interface AuthenticatedRequest extends Request {
 }
 
 let claimedOperator: ClaimedOperator | null = null;
+let cachedEnvDigest: { id: string; sourcePasswordHash: Buffer; scryptHash: Buffer } | null = null;
 const revokedTokens = new Map<string, number>();
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 
-function getEnvCredentials(): { id: string; password: string } | null {
+function getEnvCredentials(): { id: string; scryptHash: Buffer } | null {
   const id = process.env.OPERATOR_ID?.trim() ?? '';
   const password = process.env.OPERATOR_PASSWORD ?? '';
-  if (id.length > 0 && password.length > 0) {
-    return { id, password };
+  if (id.length === 0 || password.length === 0) {
+    cachedEnvDigest = null;
+    return null;
   }
-  return null;
+
+  const pwSha = crypto.createHash('sha256').update(password, 'utf8').digest();
+  if (
+    !cachedEnvDigest ||
+    cachedEnvDigest.id !== id ||
+    !crypto.timingSafeEqual(cachedEnvDigest.sourcePasswordHash, pwSha)
+  ) {
+    cachedEnvDigest = {
+      id,
+      sourcePasswordHash: pwSha,
+      scryptHash: crypto.scryptSync(password, ENV_HASH_SALT, 64),
+    };
+  }
+
+  return { id: cachedEnvDigest.id, scryptHash: cachedEnvDigest.scryptHash };
 }
 
 function constantTimeStringEqual(a: string, b: string): boolean {
   const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
   const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
   return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function pruneRevokedTokens(now: number): void {
+  for (const [jti, exp] of revokedTokens.entries()) {
+    if (exp <= now) revokedTokens.delete(jti);
+  }
+  while (revokedTokens.size > MAX_REVOKED_TOKENS) {
+    const oldest = revokedTokens.keys().next().value;
+    if (!oldest) break;
+    revokedTokens.delete(oldest);
+  }
 }
 
 function issueToken(operatorId: string): { token: string; expiresAt: number } {
@@ -72,6 +102,7 @@ function issueToken(operatorId: string): { token: string; expiresAt: number } {
 }
 
 function verifyToken(token: string): SessionPayload | null {
+  if (token.length > 1024) return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [payloadB64, sigB64] = parts;
@@ -100,10 +131,7 @@ function verifyToken(token: string): SessionPayload | null {
     const now = Date.now();
     if (decoded.exp <= now) return null;
 
-    // Prune expired revocations
-    for (const [jti, exp] of revokedTokens.entries()) {
-      if (exp <= now) revokedTokens.delete(jti);
-    }
+    pruneRevokedTokens(now);
     if (revokedTokens.has(decoded.jti)) return null;
 
     return decoded;
@@ -130,6 +158,17 @@ function checkRateLimit(ip: string): { allowed: boolean; retryAfterSec: number }
 
 function recordFailedAttempt(ip: string): void {
   const now = Date.now();
+  if (loginAttempts.size >= MAX_TRACKED_IPS) {
+    for (const [key, val] of loginAttempts.entries()) {
+      if (val.resetAt <= now) loginAttempts.delete(key);
+    }
+    while (loginAttempts.size >= MAX_TRACKED_IPS) {
+      const oldest = loginAttempts.keys().next().value;
+      if (!oldest) break;
+      loginAttempts.delete(oldest);
+    }
+  }
+
   const entry = loginAttempts.get(ip);
   if (!entry || entry.resetAt <= now) {
     loginAttempts.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
@@ -140,6 +179,14 @@ function recordFailedAttempt(ip: string): void {
 
 function clearRateLimit(ip: string): void {
   loginAttempts.delete(ip);
+}
+
+function requireJsonBody(req: Request, res: Response, next: NextFunction): void {
+  if (!req.is('application/json')) {
+    res.status(415).json({ error: 'Content-Type must be application/json.' });
+    return;
+  }
+  next();
 }
 
 function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
@@ -162,8 +209,26 @@ function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunctio
 
 async function startServer(): Promise<void> {
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '32kb' }));
+
+  // Security headers compatible with iframe preview
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    next();
+  });
+
+  // Strict no-store cache control on all API endpoints
+  app.use('/api', (_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    next();
+  });
+
+  app.use(express.json({ limit: '16kb', strict: true }));
 
   // Auth configuration status (never exposes credentials)
   app.get('/api/auth/status', (_req: Request, res: Response) => {
@@ -174,9 +239,20 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // One-time first-run operator setup (locked once claimed or env-configured)
-  app.post('/api/auth/setup', (req: Request, res: Response) => {
+  // One-time first-run operator setup (rate-limited, locked once claimed or env-configured)
+  app.post('/api/auth/setup', requireJsonBody, (req: Request, res: Response) => {
+    const ip = getClientIp(req);
+    const limit = checkRateLimit(ip);
+    if (!limit.allowed) {
+      res.setHeader('Retry-After', String(limit.retryAfterSec));
+      res.status(429).json({
+        error: `Too many attempts. Try again in ${limit.retryAfterSec}s.`,
+      });
+      return;
+    }
+
     if (getEnvCredentials() !== null || claimedOperator !== null) {
+      recordFailedAttempt(ip);
       res.status(409).json({ error: 'Operator access is already configured.' });
       return;
     }
@@ -185,12 +261,14 @@ async function startServer(): Promise<void> {
     const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
 
     if (!/^[a-zA-Z0-9._@-]{3,64}$/.test(rawId)) {
+      recordFailedAttempt(ip);
       res.status(400).json({
         error: 'Operator ID must be 3 to 64 characters (letters, numbers, ., _, @, -).',
       });
       return;
     }
     if (rawPassword.length < 8 || rawPassword.length > 128) {
+      recordFailedAttempt(ip);
       res.status(400).json({
         error: 'Password must be between 8 and 128 characters.',
       });
@@ -201,12 +279,13 @@ async function startServer(): Promise<void> {
     const passwordHash = crypto.scryptSync(rawPassword, salt, 64);
     claimedOperator = { id: rawId, salt, passwordHash };
 
+    clearRateLimit(ip);
     const { token, expiresAt } = issueToken(rawId);
     res.status(201).json({ token, operatorId: rawId, expiresAt });
   });
 
-  // ID + Password login
-  app.post('/api/auth/login', (req: Request, res: Response) => {
+  // ID + Password login (rate-limited, scrypt + constant-time verification)
+  app.post('/api/auth/login', requireJsonBody, (req: Request, res: Response) => {
     const ip = getClientIp(req);
     const limit = checkRateLimit(ip);
     if (!limit.allowed) {
@@ -242,7 +321,8 @@ async function startServer(): Promise<void> {
 
     if (envCreds) {
       const idMatch = constantTimeStringEqual(rawId, envCreds.id);
-      const pwMatch = constantTimeStringEqual(rawPassword, envCreds.password);
+      const candidateHash = crypto.scryptSync(rawPassword, ENV_HASH_SALT, 64);
+      const pwMatch = crypto.timingSafeEqual(candidateHash, envCreds.scryptHash);
       valid = idMatch && pwMatch;
       verifiedId = envCreds.id;
     } else if (claimedOperator) {
@@ -274,6 +354,7 @@ async function startServer(): Promise<void> {
 
   app.post('/api/auth/logout', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     if (req.tokenJti && req.tokenExp) {
+      pruneRevokedTokens(Date.now());
       revokedTokens.set(req.tokenJti, req.tokenExp);
     }
     res.json({ ok: true });

@@ -21,6 +21,7 @@ import {
   DEFAULT_CONFIG,
   DEFAULT_WHITELIST_TEXT,
   FirewallConfig,
+  sanitizeConfig,
 } from './lib/firewallEngine';
 import { buildZipBlob } from './lib/zipBuilder';
 
@@ -50,7 +51,7 @@ export default function App() {
   const [config, setConfig] = useState<FirewallConfig>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_CONFIG_KEY);
-      if (saved) return { ...DEFAULT_CONFIG, ...JSON.parse(saved) };
+      if (saved) return sanitizeConfig(JSON.parse(saved));
     } catch {
       // Fallback to defaults
     }
@@ -107,6 +108,52 @@ export default function App() {
       window.history.replaceState(null, '', '/');
     }
   }, [authStatusLoading, authToken, operatorId]);
+
+  // Periodic server session check & 15-minute idle auto-lock
+  useEffect(() => {
+    if (!authToken) return;
+
+    let idleTimer: number | undefined;
+    const lockForInactivity = () => {
+      setAuthToken(null);
+      setOperatorId(null);
+      setEnforceMode(false);
+      void fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
+      }).catch(() => {});
+    };
+
+    const resetIdleTimer = () => {
+      if (idleTimer !== undefined) window.clearTimeout(idleTimer);
+      idleTimer = window.setTimeout(lockForInactivity, 15 * 60 * 1000);
+    };
+
+    resetIdleTimer();
+    const events: (keyof WindowEventMap)[] = ['mousedown', 'keydown', 'touchstart'];
+    events.forEach((ev) => window.addEventListener(ev, resetIdleTimer, { passive: true }));
+
+    const heartbeat = window.setInterval(async () => {
+      try {
+        const res = await fetch('/api/auth/me', {
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+        if (!res.ok) {
+          setAuthToken(null);
+          setOperatorId(null);
+          setEnforceMode(false);
+        }
+      } catch {
+        // Retain state on transient offline glitch; server still rejects expired tokens
+      }
+    }, 5 * 60 * 1000);
+
+    return () => {
+      if (idleTimer !== undefined) window.clearTimeout(idleTimer);
+      window.clearInterval(heartbeat);
+      events.forEach((ev) => window.removeEventListener(ev, resetIdleTimer));
+    };
+  }, [authToken]);
 
   useEffect(() => {
     const root = document.documentElement;
