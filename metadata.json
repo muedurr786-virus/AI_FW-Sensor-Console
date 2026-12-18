@@ -1,0 +1,6 @@
+{
+  "name": "AI_FW Sensor Console",
+  "description": "Defensive AI-assist firewall sensor console, traffic flow simulator, whitelist & config manager, and hardened Linux deployment bundle.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
